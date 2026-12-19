@@ -4,6 +4,9 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
+import com.example.data.AppAccentPalette
+import com.example.data.AppThemeMode
 import com.example.data.BoardCell
 import com.example.data.BoardLayout
 import com.example.data.BonusType
@@ -18,6 +21,8 @@ import com.example.data.SortMode
 import com.example.data.SpellingBeeWord
 import com.example.data.UnscrambleFilter
 import com.example.data.UnscrambleResult
+import com.example.data.UpdateCheckState
+import com.example.data.UpdateChecker
 import com.example.data.WordCheckResult
 import com.example.domain.solver.BoardSolverEngine
 import com.example.domain.solver.OcrBoardScanner
@@ -82,11 +87,23 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
 
     val dictionaryStats: StateFlow<DictionaryStats> = dictionaryRepo.stats
 
-    val isDarkTheme: StateFlow<Boolean> = prefsRepo.isDarkTheme
+    val themeMode: StateFlow<AppThemeMode> = prefsRepo.themeMode
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppThemeMode.DARK)
+
+    val accentPalette: StateFlow<AppAccentPalette> = prefsRepo.accentPalette
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppAccentPalette.TOURNAMENT_GOLD)
+
+    val useDynamicColor: StateFlow<Boolean> = prefsRepo.useDynamicColor
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val useExpressiveMotion: StateFlow<Boolean> = prefsRepo.useExpressiveMotion
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
 
     val showCoordinates: StateFlow<Boolean> = prefsRepo.showCoordinates
         .stateIn(viewModelScope, SharingStarted.Eagerly, true)
+
+    private val _updateCheckState = MutableStateFlow<UpdateCheckState>(UpdateCheckState.Idle)
+    val updateCheckState: StateFlow<UpdateCheckState> = _updateCheckState.asStateFlow()
 
     private val _gameMode = MutableStateFlow(GameMode.SCRABBLE_US)
     val gameMode: StateFlow<GameMode> = _gameMode.asStateFlow()
@@ -109,6 +126,9 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _isUnscrambling = MutableStateFlow(false)
     val isUnscrambling: StateFlow<Boolean> = _isUnscrambling.asStateFlow()
+
+    private val _isScanningRack = MutableStateFlow(false)
+    val isScanningRack: StateFlow<Boolean> = _isScanningRack.asStateFlow()
 
     // --- Board Solver ---
     private val _boardState = MutableStateFlow(BoardUiState())
@@ -155,12 +175,39 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
         _snackbarEvents.tryEmit(msg)
     }
 
-    fun setDarkTheme(enabled: Boolean) {
-        viewModelScope.launch { prefsRepo.setDarkTheme(enabled) }
+    fun setThemeMode(mode: AppThemeMode) {
+        viewModelScope.launch { prefsRepo.setThemeMode(mode) }
+    }
+
+    fun setAccentPalette(palette: AppAccentPalette) {
+        viewModelScope.launch { prefsRepo.setAccentPalette(palette) }
+    }
+
+    fun setDynamicColor(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setDynamicColor(enabled) }
+    }
+
+    fun setExpressiveMotion(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setExpressiveMotion(enabled) }
     }
 
     fun setShowCoordinates(enabled: Boolean) {
         viewModelScope.launch { prefsRepo.setShowCoordinates(enabled) }
+    }
+
+    fun checkForUpdates() {
+        if (_updateCheckState.value is UpdateCheckState.Checking) return
+        viewModelScope.launch {
+            _updateCheckState.value = UpdateCheckState.Checking
+            val result = UpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)
+            _updateCheckState.value = result
+            when (result) {
+                is UpdateCheckState.UpdateAvailable -> emitMessage("Update ${result.latestTag} available!")
+                is UpdateCheckState.UpToDate -> emitMessage("TileFinder v${result.currentVersion} is up to date")
+                is UpdateCheckState.Error -> emitMessage(result.message)
+                else -> Unit
+            }
+        }
     }
 
     fun setGameMode(mode: GameMode, persistDefault: Boolean = false) {
@@ -469,8 +516,10 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
                     solveBoard(debounced = false)
                 }
                 emitMessage(
-                    if (scan.tilesDetected > 0) "Imported ${scan.tilesDetected} tiles"
-                    else "No tiles recognized—try cropping closer"
+                    if (scan.tilesDetected > 0 || scan.detectedRack.isNotEmpty()) {
+                        "Imported ${scan.tilesDetected} tiles" +
+                            if (scan.detectedRack.isNotEmpty()) " & rack ${scan.detectedRack}" else ""
+                    } else "No tiles recognized—try cropping closer"
                 )
             }.onFailure { err ->
                 _boardState.update {
@@ -479,6 +528,52 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
                         ocrMessage = "Scan error: ${err.localizedMessage ?: "Unknown error"}"
                     )
                 }
+            }
+        }
+    }
+
+    fun scanRackScreenshot(uri: Uri, targetBoard: Boolean) {
+        viewModelScope.launch {
+            _isScanningRack.value = true
+            if (targetBoard) {
+                _boardState.update { it.copy(isScanningOcr = true, ocrMessage = "Detecting 7-tile rack…") }
+            }
+            val result = OcrBoardScanner.scanRackScreenshot(getApplication(), uri)
+            _isScanningRack.value = false
+            result.onSuccess { rackScan ->
+                if (rackScan.rack.isNotEmpty()) {
+                    if (targetBoard) {
+                        updateBoardRack(rackScan.rack)
+                        _boardState.update {
+                            it.copy(
+                                isScanningOcr = false,
+                                ocrMessage = rackScan.confidenceNote
+                            )
+                        }
+                        if (!_boardState.value.autoSuggest) {
+                            solveBoard(debounced = false)
+                        }
+                    } else {
+                        updateRackInput(rackScan.rack)
+                    }
+                    emitMessage(rackScan.confidenceNote)
+                } else {
+                    if (targetBoard) {
+                        _boardState.update {
+                            it.copy(
+                                isScanningOcr = false,
+                                ocrMessage = rackScan.confidenceNote
+                            )
+                        }
+                    }
+                    emitMessage(rackScan.confidenceNote)
+                }
+            }.onFailure { err ->
+                val msg = "Rack scan error: ${err.localizedMessage ?: "Unknown error"}"
+                if (targetBoard) {
+                    _boardState.update { it.copy(isScanningOcr = false, ocrMessage = msg) }
+                }
+                emitMessage(msg)
             }
         }
     }

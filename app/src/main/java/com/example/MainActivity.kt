@@ -18,8 +18,17 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            val isDarkTheme by viewModel.isDarkTheme.collectAsStateWithLifecycle()
-            TileFinderTheme(darkTheme = isDarkTheme) {
+            val themeMode by viewModel.themeMode.collectAsStateWithLifecycle()
+            val accentPalette by viewModel.accentPalette.collectAsStateWithLifecycle()
+            val useDynamicColor by viewModel.useDynamicColor.collectAsStateWithLifecycle()
+            val useExpressiveMotion by viewModel.useExpressiveMotion.collectAsStateWithLifecycle()
+
+            TileFinderTheme(
+                themeMode = themeMode,
+                accentPalette = accentPalette,
+                useDynamicColor = useDynamicColor,
+                useExpressiveMotion = useExpressiveMotion
+            ) {
                 TileFinderApp(viewModel = viewModel)
             }
         }

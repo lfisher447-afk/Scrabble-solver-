@@ -44,11 +44,12 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -108,7 +109,7 @@ import com.example.ui.theme.TileFacePreview
 import com.example.ui.theme.TileTextDark
 import com.example.ui.theme.TileTextWildcard
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun BoardSolverScreen(viewModel: TileFinderViewModel) {
     val state by viewModel.boardState.collectAsStateWithLifecycle()
@@ -120,6 +121,14 @@ fun BoardSolverScreen(viewModel: TileFinderViewModel) {
     ) { uri ->
         if (uri != null) {
             viewModel.importBoardScreenshot(uri)
+        }
+    }
+
+    val rackPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.scanRackScreenshot(uri, targetBoard = true)
         }
     }
 
@@ -292,7 +301,7 @@ fun BoardSolverScreen(viewModel: TileFinderViewModel) {
 
                 // Status / Progress banner
                 AnimatedVisibility(visible = state.isScanningOcr || state.isSolving) {
-                    LinearProgressIndicator(
+                    LinearWavyProgressIndicator(
                         modifier = Modifier.fillMaxWidth(),
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -349,12 +358,29 @@ fun BoardSolverScreen(viewModel: TileFinderViewModel) {
                             placeholder = { Text("7-tile rack (e.g. SERTIA?)") },
                             singleLine = true,
                             trailingIcon = {
-                                if (state.rack.isNotEmpty()) {
-                                    IconButton(onClick = { viewModel.updateBoardRack("") }) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(
+                                        onClick = {
+                                            rackPickerLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                            )
+                                        },
+                                        enabled = !state.isScanningOcr,
+                                        modifier = Modifier.testTag("board_scan_rack_button")
+                                    ) {
                                         Icon(
-                                            imageVector = Icons.Filled.Clear,
-                                            contentDescription = "Clear rack"
+                                            imageVector = Icons.Filled.AddPhotoAlternate,
+                                            contentDescription = "Scan 7-tile rack screenshot",
+                                            tint = MaterialTheme.colorScheme.primary
                                         )
+                                    }
+                                    if (state.rack.isNotEmpty()) {
+                                        IconButton(onClick = { viewModel.updateBoardRack("") }) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Clear,
+                                                contentDescription = "Clear rack"
+                                            )
+                                        }
                                     }
                                 }
                             },

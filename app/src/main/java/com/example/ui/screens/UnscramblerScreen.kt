@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -28,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandLess
@@ -36,11 +40,12 @@ import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -77,7 +82,7 @@ import com.example.ui.components.PointBadge
 import com.example.ui.components.TactileLetterTile
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun UnscramblerScreen(
     viewModel: TileFinderViewModel,
@@ -89,9 +94,18 @@ fun UnscramblerScreen(
     val sortMode by viewModel.sortMode.collectAsStateWithLifecycle()
     val results by viewModel.unscrambleResults.collectAsStateWithLifecycle()
     val isUnscrambling by viewModel.isUnscrambling.collectAsStateWithLifecycle()
+    val isScanningRack by viewModel.isScanningRack.collectAsStateWithLifecycle()
 
     var filtersExpanded by rememberSaveable { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
+
+    val rackPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.scanRackScreenshot(uri, targetBoard = false)
+        }
+    }
 
     val groupedByLength = remember(results, sortMode) {
         if (sortMode == SortMode.BY_LENGTH) {
@@ -181,6 +195,21 @@ fun UnscramblerScreen(
                 },
                 trailingIcon = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = {
+                                rackPhotoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            enabled = !isScanningRack,
+                            modifier = Modifier.testTag("scan_rack_screenshot_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AddPhotoAlternate,
+                                contentDescription = "Scan 7-tile rack screenshot",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
                         IconButton(
                             onClick = { viewModel.appendWildcard() },
                             modifier = Modifier.testTag("add_wildcard_button")
@@ -394,9 +423,11 @@ fun UnscramblerScreen(
             }
         }
 
-        if (dictLoading || isUnscrambling) {
-            LinearProgressIndicator(
-                modifier = Modifier.fillMaxWidth(),
+        if (dictLoading || isUnscrambling || isScanningRack) {
+            LinearWavyProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
                 color = MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
             )
@@ -407,19 +438,40 @@ fun UnscramblerScreen(
             EmptyStatePanel(
                 icon = Icons.Filled.TextFields,
                 title = "Unscramble any rack",
-                subtitle = "Type up to 15 letters and up to 3 wildcards (?) to find the highest-scoring plays offline.",
+                subtitle = "Type up to 15 letters and 3 wildcards (?), or scan a Scrabble GO / WWF screenshot to auto-detect your 7-tile rack.",
                 action = {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
                         AssistChip(
-                            onClick = { viewModel.updateRackInput("QATZEA?") },
-                            label = { Text("Try QATZEA?") },
-                            modifier = Modifier.testTag("sample_rack_1")
+                            onClick = {
+                                rackPhotoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.AddPhotoAlternate,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            label = { Text("Scan 7-Tile Rack Screenshot") },
+                            modifier = Modifier.testTag("empty_scan_rack_chip")
                         )
-                        AssistChip(
-                            onClick = { viewModel.updateRackInput("SERTIA?") },
-                            label = { Text("Try SERTIA?") },
-                            modifier = Modifier.testTag("sample_rack_2")
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AssistChip(
+                                onClick = { viewModel.updateRackInput("QATZEA?") },
+                                label = { Text("Try QATZEA?") },
+                                modifier = Modifier.testTag("sample_rack_1")
+                            )
+                            AssistChip(
+                                onClick = { viewModel.updateRackInput("SERTIA?") },
+                                label = { Text("Try SERTIA?") },
+                                modifier = Modifier.testTag("sample_rack_2")
+                            )
+                        }
                     }
                 },
                 modifier = Modifier.weight(1f)

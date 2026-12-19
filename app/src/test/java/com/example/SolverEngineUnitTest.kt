@@ -118,4 +118,13 @@ class SolverEngineUnitTest {
         assertTrue(wwf.contains("EMOJI"))
         assertTrue(twl.contains("QUARTZ"))
     }
+
+    @Test
+    fun updateChecker_comparesSemverTags() {
+        assertTrue(com.example.data.UpdateChecker.isNewerVersion("v1.0.3", "1.0.2"))
+        assertTrue(com.example.data.UpdateChecker.isNewerVersion("v1.1.0", "1.0.2"))
+        assertTrue(com.example.data.UpdateChecker.isNewerVersion("2.0.0", "1.0.2"))
+        assertFalse(com.example.data.UpdateChecker.isNewerVersion("v1.0.2", "1.0.2"))
+        assertFalse(com.example.data.UpdateChecker.isNewerVersion("v1.0.1", "1.0.2"))
+    }
 }
