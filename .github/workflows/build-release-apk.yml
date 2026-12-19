@@ -69,7 +69,7 @@ jobs:
         run: |
           if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
-            COMPILE_SDK=$(grep -oE 'release\([0-9]+\)' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+' || echo "36")
+            COMPILE_SDK=$(grep -oE 'release\([0-9]+\)' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+' || echo "37")
             if [ ! -d "${ANDROID_HOME}/platforms/android-${COMPILE_SDK}" ]; then
               yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
                 "platforms;android-${COMPILE_SDK}" \
@@ -132,7 +132,7 @@ jobs:
         run: |
           if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
-            COMPILE_SDK=$(grep -oE 'release\([0-9]+\)' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+' || echo "36")
+            COMPILE_SDK=$(grep -oE 'release\([0-9]+\)' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+' || echo "37")
             if [ ! -d "${ANDROID_HOME}/platforms/android-${COMPILE_SDK}" ]; then
               yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
                 "platforms;android-${COMPILE_SDK}" \

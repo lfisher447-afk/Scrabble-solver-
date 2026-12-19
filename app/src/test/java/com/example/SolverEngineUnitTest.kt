@@ -124,7 +124,9 @@ class SolverEngineUnitTest {
         assertTrue(com.example.data.UpdateChecker.isNewerVersion("v1.0.3", "1.0.2"))
         assertTrue(com.example.data.UpdateChecker.isNewerVersion("v1.1.0", "1.0.2"))
         assertTrue(com.example.data.UpdateChecker.isNewerVersion("2.0.0", "1.0.2"))
-        assertFalse(com.example.data.UpdateChecker.isNewerVersion("v1.0.2", "1.0.2"))
+        assertTrue(com.example.data.UpdateChecker.isNewerVersion("v2.0.1", "2.0.0"))
+        assertFalse(com.example.data.UpdateChecker.isNewerVersion("v2.0.0", "2.0.0"))
+        assertFalse(com.example.data.UpdateChecker.isNewerVersion("v1.0.2", "2.0.0"))
         assertFalse(com.example.data.UpdateChecker.isNewerVersion("v1.0.1", "1.0.2"))
     }
 
@@ -175,5 +177,46 @@ class SolverEngineUnitTest {
         val crossSum = top.crossWordScores.sumOf { it.second }
         assertEquals(top.score, top.mainWordScore + crossSum + top.bingoBonusApplied)
         assertEquals(top.score + top.leaveScore, top.equityScore, 0.2)
+    }
+
+    @Test
+    fun websterParser_parsesPosDefinitionsExamplesSynonymsAndFiltersStubs() {
+        val raw = """
+            (p. pr.) of Run
+
+            (n.) 1. A swift journey on foot; as, a morning run in the park. 2. A continuous series. Syn. -- sprint, dash, race.
+        """.trimIndent()
+        val entry = com.example.data.WebsterParser.parse("run", raw, origin = "Old English rinnan", stemNote = null)
+        assertEquals("run", entry.word)
+        assertEquals("Old English rinnan", entry.origin)
+        assertEquals(1, entry.meanings.size)
+        val noun = entry.meanings.first()
+        assertEquals("noun", noun.partOfSpeech)
+        assertEquals(2, noun.definitions.size)
+        assertEquals("A swift journey on foot", noun.definitions[0].definition)
+        assertEquals("a morning run in the park.", noun.definitions[0].example)
+        assertTrue(noun.synonyms.containsAll(listOf("sprint", "dash", "race")))
+    }
+
+    @Test
+    fun websterParser_buildsEnglishStemCandidatesAndLevenshtein() {
+        val runningStems = com.example.data.WebsterParser.buildEnglishCandidates("running").map { it.first }
+        assertTrue(runningStems.contains("run"))
+        val storiesStems = com.example.data.WebsterParser.buildEnglishCandidates("stories").map { it.first }
+        assertTrue(storiesStems.contains("story"))
+        assertEquals(0, com.example.data.WebsterParser.levenshteinDistance("quartz", "quartz"))
+        assertEquals(1, com.example.data.WebsterParser.levenshteinDistance("quarz", "quartz"))
+        assertEquals(2, com.example.data.WebsterParser.levenshteinDistance("recieve", "receive"))
+    }
+
+    @Test
+    fun builtInDictionary_findsCuratedRichEntries() {
+        assertTrue(com.example.data.BuiltInDictionary.entries.size >= 50)
+        val acumen = com.example.data.BuiltInDictionary.find("ACUMEN")
+        assertNotNull(acumen)
+        assertTrue(acumen!!.phonetic.isNotBlank())
+        assertTrue(acumen.origin.isNotBlank())
+        assertTrue(acumen.meanings.first().definitions.first().synonyms.isNotEmpty())
+        assertTrue(acumen.meanings.first().definitions.first().antonyms.isNotEmpty())
     }
 }

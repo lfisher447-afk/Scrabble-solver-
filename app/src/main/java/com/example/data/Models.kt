@@ -126,6 +126,8 @@ data class WordCheckResult(
     val letterCount: Int,
     val definition: String? = null,
     val origin: String? = null,
+    val entry: WordEntry? = null,
+    val suggestions: List<String> = emptyList(),
     val hooks: WordHooks = WordHooks(),
     val frequencyRank: Int? = null
 )

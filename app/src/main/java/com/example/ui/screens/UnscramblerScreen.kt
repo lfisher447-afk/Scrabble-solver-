@@ -141,7 +141,7 @@ fun UnscramblerScreen(
             ) {
                 Column {
                     Text(
-                        text = "TileFinder",
+                        text = "Anagram Unscrambler",
                         style = MaterialTheme.typography.headlineMedium,
                         color = MaterialTheme.colorScheme.onBackground
                     )

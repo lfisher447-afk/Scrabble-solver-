@@ -116,6 +116,7 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
     val dictStats by viewModel.dictionaryStats.collectAsStateWithLifecycle()
     val tileBag by viewModel.tileBag.collectAsStateWithLifecycle()
     val inspectedMove by viewModel.inspectedMove.collectAsStateWithLifecycle()
+    val savedWords by viewModel.savedWords.collectAsStateWithLifecycle()
 
     var showTileTracker by remember { mutableStateOf(false) }
     var showWordTools by remember { mutableStateOf(false) }
@@ -965,9 +966,20 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
     }
 
     inspectedMove?.let { inspection ->
+        val isSaved = savedWords.any { it.word == inspection.move.word }
         MoveDetailSheet(
             inspection = inspection,
             gameMode = gameMode,
+            isSaved = isSaved,
+            onToggleSave = { pos, snippet ->
+                viewModel.toggleSavedWord(inspection.move.word, pos, snippet)
+            },
+            onWordTap = { word ->
+                viewModel.dismissMoveInspection()
+                viewModel.updateWordCheck(word)
+                wordToolsInitialTab = WordToolTab.CHECK
+                showWordTools = true
+            },
             onDismiss = { viewModel.dismissMoveInspection() },
             onApplyMove = { viewModel.applyMoveToBoard(it) },
             onCopyWord = copyWord

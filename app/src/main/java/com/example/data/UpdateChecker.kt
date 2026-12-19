@@ -24,7 +24,7 @@ data class ChangelogEntry(
 object AppChangelog {
     val entries: List<ChangelogEntry> = listOf(
         ChangelogEntry(
-            version = "v2.0 (Unified)",
+            version = "v2.0.0",
             dateLabel = "Current Build",
             isCurrent = true,
             highlights = listOf(

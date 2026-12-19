@@ -19,6 +19,8 @@ import com.example.data.MoveResult
 import com.example.data.MoveSortMode
 import com.example.data.OfflineDefinition
 import com.example.data.PreferencesRepository
+import com.example.data.SavedWordItem
+import com.example.data.SavedWordsStore
 import com.example.data.SortMode
 import com.example.data.SpellingBeeWord
 import com.example.data.TileBagSnapshot
@@ -28,6 +30,7 @@ import com.example.data.UnscrambleResult
 import com.example.data.UpdateCheckState
 import com.example.data.UpdateChecker
 import com.example.data.WordCheckResult
+import com.example.data.WordEntry
 import com.example.domain.solver.BoardSolverEngine
 import com.example.domain.solver.OcrBoardScanner
 import com.example.domain.solver.QueensSolver
@@ -53,6 +56,7 @@ import kotlinx.coroutines.withContext
 data class MoveInspectionState(
     val move: MoveResult,
     val definition: OfflineDefinition? = null,
+    val entry: WordEntry? = null,
     val frequencyRank: Int? = null,
     val isLoadingDefinition: Boolean = true
 )
@@ -127,8 +131,10 @@ data class PuzzlesUiState(
 class TileFinderViewModel(application: Application) : AndroidViewModel(application) {
     private val dictionaryRepo = DictionaryRepository(application)
     private val prefsRepo = PreferencesRepository(application)
+    private val savedWordsStore = SavedWordsStore(application)
 
     val dictionaryStats: StateFlow<DictionaryStats> = dictionaryRepo.stats
+    val savedWords: StateFlow<List<SavedWordItem>> = savedWordsStore.savedWords
 
     val themeMode: StateFlow<AppThemeMode> = prefsRepo.themeMode
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppThemeMode.DARK)
@@ -220,6 +226,9 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
         viewModelScope.launch {
+            savedWordsStore.load()
+        }
+        viewModelScope.launch {
             dictionaryRepo.initialize()
             refreshWordle()
             refreshSpellingBee()
@@ -228,6 +237,21 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
             if (_boardState.value.rack.isNotEmpty()) solveBoard(debounced = false)
             // Warm up bundled compressed SQLite definitions asynchronously
             dictionaryRepo.warmOfflineDefinitions()
+        }
+    }
+
+    fun toggleSavedWord(word: String, partOfSpeech: String = "", snippet: String = "") {
+        viewModelScope.launch {
+            val saved = savedWordsStore.toggle(word, partOfSpeech, snippet)
+            val clean = word.uppercase()
+            emitMessage(if (saved) "Saved $clean to bookmarks" else "Removed $clean from bookmarks")
+        }
+    }
+
+    fun removeSavedWord(word: String) {
+        viewModelScope.launch {
+            savedWordsStore.remove(word)
+            emitMessage("Removed ${word.uppercase()}")
         }
     }
 
@@ -549,12 +573,19 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
         moveDefinitionJob?.cancel()
         _inspectedMove.value = MoveInspectionState(move = move, isLoadingDefinition = true)
         moveDefinitionJob = viewModelScope.launch {
-            val def = dictionaryRepo.lookupDefinition(move.word)
+            val entry = dictionaryRepo.lookupRichEntry(move.word)
+            val def = entry?.let {
+                OfflineDefinition(
+                    definition = it.primaryDefinitionText,
+                    origin = it.origin.takeIf { o -> o.isNotBlank() }
+                )
+            }
             val freq = dictionaryRepo.getFrequencyRank(move.word)
             _inspectedMove.update { current ->
                 if (current?.move == move) {
                     current.copy(
                         definition = def,
+                        entry = entry,
                         frequencyRank = freq,
                         isLoadingDefinition = false
                     )
@@ -775,13 +806,26 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
         }
         val baseResult = dictionaryRepo.checkWord(clean, _gameMode.value)
         _wordCheckResult.value = baseResult
+        val isInvalidEverywhere = !baseResult.validInTwl && !baseResult.validInSowpods && !baseResult.validInWwf
         wordDefinitionJob = viewModelScope.launch {
-            val extra = dictionaryRepo.lookupDefinition(clean) ?: return@launch
-            if (_wordCheckInput.value == clean) {
+            val suggestions = if (isInvalidEverywhere) {
+                dictionaryRepo.getDidYouMeanSuggestions(clean)
+            } else {
+                emptyList()
+            }
+            if (_wordCheckInput.value == clean && suggestions.isNotEmpty()) {
+                _wordCheckResult.update { current ->
+                    current?.takeIf { it.word == clean }?.copy(suggestions = suggestions)
+                }
+            }
+
+            val entry = dictionaryRepo.lookupRichEntry(clean)
+            if (_wordCheckInput.value == clean && entry != null) {
                 _wordCheckResult.update { current ->
                     current?.takeIf { it.word == clean }?.copy(
-                        definition = extra.definition,
-                        origin = extra.origin
+                        definition = entry.primaryDefinitionText,
+                        origin = entry.origin.takeIf { it.isNotBlank() },
+                        entry = entry
                     )
                 }
             }

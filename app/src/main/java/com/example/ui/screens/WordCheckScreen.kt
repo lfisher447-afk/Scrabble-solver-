@@ -8,6 +8,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,10 +23,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Spellcheck
+import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,14 +53,17 @@ import com.example.data.GameMode
 import com.example.ui.TileFinderViewModel
 import com.example.ui.components.CompactStatPill
 import com.example.ui.components.EmptyStatePanel
+import com.example.ui.components.RichWordEntryCard
 import com.example.ui.components.TactileLetterTile
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalExtendedColors
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WordCheckScreen(viewModel: TileFinderViewModel) {
     val input by viewModel.wordCheckInput.collectAsStateWithLifecycle()
     val result by viewModel.wordCheckResult.collectAsStateWithLifecycle()
+    val savedWords by viewModel.savedWords.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier
@@ -71,7 +78,7 @@ fun WordCheckScreen(viewModel: TileFinderViewModel) {
             color = MaterialTheme.colorScheme.onBackground
         )
         Text(
-            text = "Instant multi-dictionary lookup: US TWL, UK SOWPODS & Words With Friends",
+            text = "Instant multi-dictionary lookup: Scrabble GO (TWL), SOWPODS (CSW) & WWF",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -156,13 +163,36 @@ fun WordCheckScreen(viewModel: TileFinderViewModel) {
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         modifier = Modifier.fillMaxWidth()
                     ) {
+                        val isSaved = savedWords.any { it.word == res.word }
                         Column(modifier = Modifier.padding(16.dp)) {
-                            Text(
-                                text = "TILE BREAKDOWN",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "TILE BREAKDOWN",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                IconButton(
+                                    onClick = {
+                                        val pos = res.entry?.meanings?.firstOrNull()?.partOfSpeech.orEmpty()
+                                        val snippet = res.entry?.primaryDefinitionText
+                                            ?: res.definition.orEmpty()
+                                        viewModel.toggleSavedWord(res.word, pos, snippet)
+                                    },
+                                    modifier = Modifier.testTag("word_check_bookmark_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isSaved) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                                        contentDescription = if (isSaved) "Remove bookmark" else "Save word",
+                                        tint = if (isSaved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -206,7 +236,7 @@ fun WordCheckScreen(viewModel: TileFinderViewModel) {
 
                     // Large VALID / INVALID verdict cards for all 3 dictionaries
                     VerdictCard(
-                        title = "Scrabble US (TWL)",
+                        title = "Scrabble GO / US (TWL)",
                         subtitle = "North American tournament lexicon (NWL)",
                         word = res.word,
                         isValid = res.validInTwl,
@@ -232,13 +262,63 @@ fun WordCheckScreen(viewModel: TileFinderViewModel) {
                         testTag = "verdict_wwf"
                     )
 
+                    // "Did you mean?" fuzzy suggestions when invalid across all 3 dictionaries
+                    if (!res.validInTwl && !res.validInSowpods && !res.validInWwf && res.suggestions.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("did_you_mean_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "DID YOU MEAN?",
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 10.sp,
+                                    letterSpacing = 1.sp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    res.suggestions.forEach { suggestion ->
+                                        AssistChip(
+                                            onClick = { viewModel.updateWordCheck(suggestion) },
+                                            label = {
+                                                Text(
+                                                    text = suggestion,
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("suggestion_chip_$suggestion")
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     com.example.ui.sheets.HooksCard(
                         word = res.word,
                         hooks = res.hooks,
                         modifier = Modifier.testTag("word_hooks_card")
                     )
 
-                    if (!res.definition.isNullOrBlank() || !res.origin.isNullOrBlank() || res.frequencyRank != null) {
+                    if (res.entry != null) {
+                        RichWordEntryCard(
+                            entry = res.entry,
+                            frequencyRank = res.frequencyRank,
+                            onWordTap = { viewModel.updateWordCheck(it) },
+                            modifier = Modifier.testTag("word_definition_card")
+                        )
+                    } else if (!res.definition.isNullOrBlank() || !res.origin.isNullOrBlank() || res.frequencyRank != null) {
                         Surface(
                             shape = RoundedCornerShape(18.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerLow,

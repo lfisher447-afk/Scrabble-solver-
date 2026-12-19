@@ -18,14 +18,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoStories
+import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.TrendingUp
+import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -45,6 +48,7 @@ import com.example.data.MoveResult
 import com.example.data.WordHooks
 import com.example.ui.MoveInspectionState
 import com.example.ui.components.PointBadge
+import com.example.ui.components.RichWordEntryCard
 import com.example.ui.components.TactileLetterTile
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalExtendedColors
@@ -54,6 +58,9 @@ import com.example.ui.theme.LocalExtendedColors
 fun MoveDetailSheet(
     inspection: MoveInspectionState,
     gameMode: GameMode,
+    isSaved: Boolean = false,
+    onToggleSave: ((pos: String, snippet: String) -> Unit)? = null,
+    onWordTap: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
     onApplyMove: (MoveResult) -> Unit,
     onCopyWord: (String) -> Unit
@@ -95,7 +102,27 @@ fun MoveDetailSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                PointBadge(points = move.score, isBingo = move.isBingo)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onToggleSave != null) {
+                        IconButton(
+                            onClick = {
+                                val pos = inspection.entry?.meanings?.firstOrNull()?.partOfSpeech.orEmpty()
+                                val snippet = inspection.entry?.primaryDefinitionText
+                                    ?: inspection.definition?.definition.orEmpty()
+                                onToggleSave(pos, snippet)
+                            },
+                            modifier = Modifier.testTag("sheet_bookmark_word_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isSaved) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                                contentDescription = if (isSaved) "Remove bookmark" else "Bookmark word",
+                                tint = if (isSaved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+                    PointBadge(points = move.score, isBingo = move.isBingo)
+                }
             }
 
             // Visual tile strip (gold = newly placed from rack)
@@ -245,20 +272,16 @@ fun MoveDetailSheet(
             // Hooks section (front / back extensions)
             HooksCard(word = move.word, hooks = move.hooks)
 
-            // Offline Definition & Etymology
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+            // Rich Definition & Etymology (Curated / Webster / Free Dictionary API)
+            if (inspection.isLoadingDefinition) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
@@ -269,7 +292,7 @@ fun MoveDetailSheet(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "OFFLINE DEFINITION",
+                                text = "LOOKING UP DEFINITION…",
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 10.sp,
@@ -277,41 +300,44 @@ fun MoveDetailSheet(
                                 color = MaterialTheme.colorScheme.primary
                             )
                         }
-                        inspection.frequencyRank?.let { rank ->
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHighest
-                            ) {
-                                Text(
-                                    text = "Top #$rank",
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontSize = 10.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    if (inspection.isLoadingDefinition) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    } else if (inspection.definition?.definition != null) {
-                        Text(
-                            text = inspection.definition.definition,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        if (!inspection.definition.origin.isNullOrBlank()) {
-                            Spacer(Modifier.height(2.dp))
+                    }
+                }
+            } else if (inspection.entry != null) {
+                RichWordEntryCard(
+                    entry = inspection.entry,
+                    frequencyRank = inspection.frequencyRank,
+                    onWordTap = onWordTap
+                )
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoStories,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "Origin: ${inspection.definition.origin}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                text = "DEFINITION",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp,
+                                letterSpacing = 1.sp,
+                                color = MaterialTheme.colorScheme.primary
                             )
                         }
-                    } else {
                         Text(
-                            text = "Valid tournament word in ${gameMode.shortLabel}. No entry found in the bundled Webster definition table.",
+                            text = "Valid tournament word in ${gameMode.shortLabel}. No entry found in offline or online dictionaries.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

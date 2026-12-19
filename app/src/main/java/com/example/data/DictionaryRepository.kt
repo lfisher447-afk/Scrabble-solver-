@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
@@ -17,6 +19,8 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.SequenceInputStream
 import java.util.Collections
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPInputStream
 
 data class OfflineDefinition(
@@ -44,6 +48,9 @@ class DictionaryRepository(private val context: Context) {
 
     @Volatile
     private var offlineDb: SQLiteDatabase? = null
+
+    private val onlineCache = ConcurrentHashMap<String, WordEntry>()
+    private val onlineCacheFile by lazy { File(context.filesDir, ONLINE_CACHE_FILE) }
 
     private val metaPrefs = context.getSharedPreferences("dict_meta", Context.MODE_PRIVATE)
 
@@ -85,6 +92,7 @@ class DictionaryRepository(private val context: Context) {
             }
 
             val freq = loadFrequencyMap()
+            loadOnlineCache()
 
             twlTrie = newTwl
             sowpodsTrie = newSowpods
@@ -174,89 +182,327 @@ class DictionaryRepository(private val context: Context) {
     }
 
     /**
-     * Looks up a word's definition and etymology from the bundled compressed SQLite lexicon
-     * (`offline_dictionary_00..03.bin`). Falls back to inflected stem lookup (e.g. -S/-ED/-ING)
-     * so Scrabble plays almost always display helpful context.
+     * Resolves a rich structured [WordEntry] in priority order:
+     * 1. Curated [BuiltInDictionary] (instant, phonetics + examples + synonyms/antonyms)
+     * 2. Cached Free Dictionary API responses
+     * 3. Bundled SQLite Webster lexicon parsed with [WebsterParser] (with full English stemming)
+     * 4. Optional live Free Dictionary API fallback for modern words (cached to disk on hit)
      */
-    suspend fun lookupDefinition(rawWord: String): OfflineDefinition? = withContext(Dispatchers.IO) {
-        val normalized = rawWord.trim().lowercase()
+    suspend fun lookupRichEntry(
+        rawWord: String,
+        allowOnlineFallback: Boolean = true
+    ): WordEntry? = withContext(Dispatchers.IO) {
+        val normalized = rawWord.trim().lowercase(Locale.ROOT)
         if (normalized.length < 2 || !normalized.all { it in 'a'..'z' }) return@withContext null
 
-        val db = getOrOpenOfflineDb() ?: return@withContext null
-        try {
-            val direct = querySingleWord(db, normalized)
-            if (direct != null) return@withContext direct
-
-            // Fallback stem candidates for plurals / past / progressive / comparative forms
-            val candidates = buildStemCandidates(normalized)
-            for ((stem, label) in candidates) {
-                val found = querySingleWord(db, stem)
-                if (found != null && found.definition != null) {
-                    return@withContext OfflineDefinition(
-                        definition = "[$label of ${stem.uppercase()}] ${found.definition}",
-                        origin = found.origin
-                    )
-                }
-            }
-            null
-        } catch (_: Exception) {
-            null
+        // 1. Curated built-in rich entries
+        BuiltInDictionary.find(normalized)?.let { curated ->
+            return@withContext curated.copy(source = "Curated")
         }
+
+        // 2. Cached online entries
+        onlineCache[normalized]?.let { cached ->
+            return@withContext cached
+        }
+
+        // 3. Offline SQLite Webster lexicon with English stemming
+        val db = getOrOpenOfflineDb()
+        var directOrigin = ""
+        if (db != null) {
+            try {
+                directOrigin = queryEtymology(db, normalized).orEmpty()
+                val candidates = WebsterParser.buildEnglishCandidates(normalized)
+                for ((candidate, stemLabel) in candidates) {
+                    val rawDef = queryRawDefinition(db, candidate)
+                    if (!rawDef.isNullOrBlank()) {
+                        val origin = if (candidate == normalized) {
+                            directOrigin
+                        } else {
+                            queryEtymology(db, candidate).orEmpty().ifBlank { directOrigin }
+                        }
+                        val stemNote = stemLabel?.let { "$it of ${candidate.uppercase(Locale.ROOT)}" }
+                        return@withContext WebsterParser.parse(
+                            word = normalized,
+                            raw = rawDef,
+                            origin = origin,
+                            stemNote = stemNote
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // Fall through to online fallback if available
+            }
+        }
+
+        // 4. Optional live Free Dictionary API fallback
+        if (allowOnlineFallback) {
+            val onlineResult = OnlineDictionaryService.fetchWordOnline(normalized).getOrNull()
+            if (onlineResult != null) {
+                val enriched = if (onlineResult.origin.isBlank() && directOrigin.isNotBlank()) {
+                    onlineResult.copy(origin = directOrigin)
+                } else {
+                    onlineResult
+                }
+                onlineCache[normalized] = enriched
+                saveOnlineCache()
+                return@withContext enriched
+            }
+        }
+
+        // 5. Etymology-only fallback if available
+        if (directOrigin.isNotBlank()) {
+            return@withContext WordEntry(
+                word = normalized,
+                origin = directOrigin,
+                meanings = emptyList(),
+                source = "Webster Offline"
+            )
+        }
+
+        null
     }
 
-    private fun querySingleWord(db: SQLiteDatabase, word: String): OfflineDefinition? {
-        var definition: String? = null
-        var origin: String? = null
+    /**
+     * Looks up a word's definition and etymology from offline sources (curated + bundled SQLite).
+     */
+    suspend fun lookupDefinition(rawWord: String): OfflineDefinition? {
+        val entry = lookupRichEntry(rawWord, allowOnlineFallback = false) ?: return null
+        val defText = entry.primaryDefinitionText
+        val originText = entry.origin.takeIf { it.isNotBlank() }
+        return if (defText == null && originText == null) null else OfflineDefinition(defText, originText)
+    }
 
-        db.rawQuery(
+    /**
+     * Generates fuzzy "Did you mean?" spelling suggestions using phonetic prefix expansion,
+     * repeated-character collapsing, parameterized SQLite LIKE queries, and Levenshtein distance.
+     */
+    suspend fun getDidYouMeanSuggestions(rawWord: String): List<String> = withContext(Dispatchers.IO) {
+        val normalized = rawWord.trim().lowercase(Locale.ROOT).filter { it in 'a'..'z' }
+        if (normalized.length < 2) return@withContext emptyList()
+
+        val prefixes = LinkedHashSet<String>()
+        if (normalized.length >= 2) prefixes.add(normalized.take(2))
+        if (normalized.length >= 3) prefixes.add(normalized.take(3))
+
+        // Collapsed repeated characters (e.g., "accomodate" -> "acomodate")
+        val collapsed = normalized.replace(Regex("(.)\\1+"), "$1")
+        if (collapsed != normalized && collapsed.length >= 2) {
+            prefixes.add(collapsed.take(2))
+            if (collapsed.length >= 3) prefixes.add(collapsed.take(3))
+        }
+
+        // Phonetic prefix substitutions
+        val phoneticMap = mapOf(
+            "ph" to "f",
+            "f" to "ph",
+            "wh" to "w",
+            "w" to "wh",
+            "sc" to "sk",
+            "sk" to "sc",
+            "c" to "k",
+            "k" to "c",
+            "s" to "c",
+            "j" to "g",
+            "g" to "j",
+            "x" to "z",
+            "z" to "s"
+        )
+        for ((from, to) in phoneticMap) {
+            if (normalized.startsWith(from)) {
+                val swapped = to + normalized.removePrefix(from)
+                if (swapped.length >= 2) prefixes.add(swapped.take(minOf(3, swapped.length)))
+            }
+        }
+
+        val candidates = LinkedHashSet<String>()
+        // Include curated dictionary matches
+        BuiltInDictionary.search(normalized.take(minOf(3, normalized.length))).forEach {
+            candidates.add(it.lowercase(Locale.ROOT))
+        }
+
+        val minLen = maxOf(2, normalized.length - 2)
+        val maxLen = normalized.length + 2
+        val db = getOrOpenOfflineDb()
+        if (db != null) {
+            for (prefix in prefixes.take(6)) {
+                val pattern = "$prefix%"
+                val args = arrayOf(pattern, minLen.toString(), maxLen.toString())
+                runCatching {
+                    db.rawQuery(
+                        "SELECT word FROM offline_words WHERE word LIKE ? AND length(word) BETWEEN ? AND ? LIMIT 40",
+                        args
+                    ).use { cursor ->
+                        while (cursor.moveToNext()) {
+                            cursor.getString(0)?.lowercase(Locale.ROOT)?.let { candidates.add(it) }
+                        }
+                    }
+                }
+                runCatching {
+                    db.rawQuery(
+                        "SELECT word FROM scrabble_words WHERE word LIKE ? AND length(word) BETWEEN ? AND ? LIMIT 40",
+                        args
+                    ).use { cursor ->
+                        while (cursor.moveToNext()) {
+                            cursor.getString(0)?.lowercase(Locale.ROOT)?.let { candidates.add(it) }
+                        }
+                    }
+                }
+            }
+        }
+
+        candidates
+            .asSequence()
+            .filter { it != normalized && it.all { ch -> ch in 'a'..'z' } }
+            .map { cand ->
+                val dist = WebsterParser.levenshteinDistance(normalized, cand)
+                val upper = cand.uppercase(Locale.ROOT)
+                val inScrabble = twlTrie.contains(upper) || sowpodsTrie.contains(upper)
+                Triple(upper, dist, inScrabble)
+            }
+            .filter { (_, dist, _) -> dist in 1..3 }
+            .sortedWith(
+                compareBy<Triple<String, Int, Boolean>> { it.second }
+                    .thenByDescending { it.third }
+                    .thenBy { kotlin.math.abs(it.first.length - normalized.length) }
+                    .thenBy { frequencyRanks[it.first] ?: Int.MAX_VALUE }
+                    .thenBy { it.first }
+            )
+            .map { it.first }
+            .distinct()
+            .take(8)
+            .toList()
+    }
+
+    private fun queryRawDefinition(db: SQLiteDatabase, word: String): String? {
+        return db.rawQuery(
             "SELECT definition FROM offline_words WHERE word = ? LIMIT 1",
             arrayOf(word)
         ).use { cursor ->
             if (cursor.moveToFirst()) {
-                definition = cursor.getString(0)?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotEmpty() }
+                cursor.getString(0)?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
             }
         }
+    }
 
-        db.rawQuery(
+    private fun queryEtymology(db: SQLiteDatabase, word: String): String? {
+        return db.rawQuery(
             "SELECT etymology FROM etymologies WHERE word = ? LIMIT 1",
             arrayOf(word)
         ).use { cursor ->
             if (cursor.moveToFirst()) {
-                origin = cursor.getString(0)?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotEmpty() }
+                cursor.getString(0)?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
             }
         }
-
-        return if (definition == null && origin == null) null else OfflineDefinition(definition, origin)
     }
 
-    private fun buildStemCandidates(word: String): List<Pair<String, String>> {
-        val out = mutableListOf<Pair<String, String>>()
-        if (word.length > 4 && word.endsWith("ies")) out.add(word.dropLast(3) + "y" to "plural/form")
-        if (word.length > 4 && word.endsWith("es")) out.add(word.dropLast(2) to "plural/form")
-        if (word.length > 3 && word.endsWith("s")) out.add(word.dropLast(1) to "plural/form")
-        if (word.length > 5 && word.endsWith("ing")) {
-            val base = word.dropLast(3)
-            out.add(base to "present participle")
-            out.add(base + "e" to "present participle")
-            if (base.length >= 3 && base.last() == base[base.length - 2]) {
-                out.add(base.dropLast(1) to "present participle")
+    private fun loadOnlineCache() {
+        if (!onlineCacheFile.exists()) return
+        runCatching {
+            val root = JSONObject(onlineCacheFile.readText(Charsets.UTF_8))
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val obj = root.optJSONObject(key) ?: continue
+                val meaningsJson = obj.optJSONArray("meanings") ?: continue
+                val meanings = mutableListOf<WordMeaning>()
+                for (i in 0 until meaningsJson.length()) {
+                    val mObj = meaningsJson.optJSONObject(i) ?: continue
+                    val defsJson = mObj.optJSONArray("definitions") ?: continue
+                    val defs = mutableListOf<WordDefinition>()
+                    for (j in 0 until defsJson.length()) {
+                        val dObj = defsJson.optJSONObject(j) ?: continue
+                        val defText = dObj.optString("definition", "")
+                        if (defText.isBlank()) continue
+                        defs.add(
+                            WordDefinition(
+                                definition = defText,
+                                example = dObj.optString("example", "").takeIf { it.isNotBlank() },
+                                synonyms = jsonArrayToList(dObj.optJSONArray("synonyms")),
+                                antonyms = jsonArrayToList(dObj.optJSONArray("antonyms"))
+                            )
+                        )
+                    }
+                    if (defs.isNotEmpty()) {
+                        meanings.add(
+                            WordMeaning(
+                                partOfSpeech = mObj.optString("partOfSpeech", "definition"),
+                                definitions = defs,
+                                synonyms = jsonArrayToList(mObj.optJSONArray("synonyms")),
+                                antonyms = jsonArrayToList(mObj.optJSONArray("antonyms"))
+                            )
+                        )
+                    }
+                }
+                onlineCache[key] = WordEntry(
+                    word = obj.optString("word", key),
+                    phonetic = obj.optString("phonetic", ""),
+                    origin = obj.optString("origin", ""),
+                    meanings = meanings,
+                    source = obj.optString("source", "Free Dictionary API"),
+                    stemNote = obj.optString("stemNote", "").takeIf { it.isNotBlank() }
+                )
             }
         }
-        if (word.length > 4 && word.endsWith("ed")) {
-            val base = word.dropLast(2)
-            out.add(base to "past tense")
-            out.add(base + "e" to "past tense")
-            if (base.endsWith("i")) out.add(base.dropLast(1) + "y" to "past tense")
-            if (base.length >= 3 && base.last() == base[base.length - 2]) {
-                out.add(base.dropLast(1) to "past tense")
+    }
+
+    private fun saveOnlineCache() {
+        runCatching {
+            val entries = onlineCache.entries.take(MAX_ONLINE_CACHE_ENTRIES)
+            val root = JSONObject()
+            for ((key, entry) in entries) {
+                val meaningsArr = JSONArray()
+                for (m in entry.meanings) {
+                    val defsArr = JSONArray()
+                    for (d in m.definitions) {
+                        defsArr.put(
+                            JSONObject().apply {
+                                put("definition", d.definition)
+                                d.example?.let { put("example", it) }
+                                if (d.synonyms.isNotEmpty()) put("synonyms", JSONArray(d.synonyms))
+                                if (d.antonyms.isNotEmpty()) put("antonyms", JSONArray(d.antonyms))
+                            }
+                        )
+                    }
+                    meaningsArr.put(
+                        JSONObject().apply {
+                            put("partOfSpeech", m.partOfSpeech)
+                            put("definitions", defsArr)
+                            if (m.synonyms.isNotEmpty()) put("synonyms", JSONArray(m.synonyms))
+                            if (m.antonyms.isNotEmpty()) put("antonyms", JSONArray(m.antonyms))
+                        }
+                    )
+                }
+                root.put(
+                    key,
+                    JSONObject().apply {
+                        put("word", entry.word)
+                        put("phonetic", entry.phonetic)
+                        put("origin", entry.origin)
+                        put("source", entry.source)
+                        entry.stemNote?.let { put("stemNote", it) }
+                        put("meanings", meaningsArr)
+                    }
+                )
             }
+            val tmp = File(onlineCacheFile.parentFile, "${onlineCacheFile.name}.tmp")
+            tmp.writeText(root.toString(), Charsets.UTF_8)
+            if (onlineCacheFile.exists()) onlineCacheFile.delete()
+            tmp.renameTo(onlineCacheFile)
         }
-        if (word.length > 4 && word.endsWith("er")) {
-            val base = word.dropLast(2)
-            out.add(base to "form")
-            out.add(base + "e" to "form")
+    }
+
+    private fun jsonArrayToList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "").trim()
+            if (s.isNotBlank()) out.add(s)
         }
-        return out.distinctBy { it.first }
+        return out
     }
 
     private fun queryDbCounts(db: SQLiteDatabase): Pair<Int, Int> {
@@ -505,6 +751,8 @@ class DictionaryRepository(private val context: Context) {
         private const val SOWPODS_ASSET = "sowpods_words.txt"
         private const val FREQUENCY_ASSET = "frequency.txt"
         private const val OFFLINE_DB_FILE = "offline_dictionary.db"
+        private const val ONLINE_CACHE_FILE = "online_dict_cache.json"
+        private const val MAX_ONLINE_CACHE_ENTRIES = 200
         private const val MIN_OFFLINE_DB_BYTES = 1024L * 1024L
         private const val KNOWN_DEFINITION_COUNT = 110_474
         private const val KNOWN_ETYMOLOGY_COUNT = 112_748
