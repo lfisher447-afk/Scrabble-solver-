@@ -29,7 +29,7 @@ object AppChangelog {
             isCurrent = true,
             highlights = listOf(
                 "Unified single-tab Solve-From-Screenshot hub with interactive 15×15 board, tactile 7-tile rack, and instant ranked moves.",
-                "Bundled full offline lexicons (178K TWL, 267K SOWPODS, 25K frequency ranks) plus 110K definitions & 112K etymologies.",
+                "Bundled official NWL2023 / NSWL2023 (195K words & instant Scrabble definitions) as primary Scrabble GO dictionary, plus SOWPODS (267K), 25K frequency ranks & 112K etymologies.",
                 "Upgraded Scrabble GO solver with tournament rack-leave equity scoring, cross-word math breakdown, bonus hits, and front/back hooks.",
                 "Added live Unseen Tile Tracker (100/104 tile bag), Move Detail inspection sheet, and Word Tools sheet (Check, Unscramble & Puzzles).",
                 "Upgraded ML Kit screenshot scanner with automatic Scrabble GO vs. WWF board detection and confidence scoring."
@@ -59,7 +59,7 @@ object AppChangelog {
             highlights = listOf(
                 "Offline Trie-based Unscrambler supporting up to 15 letters + 3 wildcards with filters, sorting, and tap-to-copy.",
                 "Interactive 15×15 Board Solver with custom bonus board editor, live auto-suggest, top-15 moves, and screenshot OCR import.",
-                "Multi-dictionary Word Check (US TWL, UK SOWPODS, Words With Friends) and Daily Puzzles (Wordle, Spelling Bee, Queens).",
+                "Multi-dictionary Word Check (Scrabble GO NWL2023, UK SOWPODS, Words With Friends) and Daily Puzzles (Wordle, Spelling Bee, Queens).",
                 "Custom .txt dictionary importer (NWL2023/CSW21) using zero-permission Storage Access Framework and GitHub Actions APK builder."
             )
         )

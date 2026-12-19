@@ -138,7 +138,7 @@ jobs:
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
 
-      - name: Ensure Android SDK platform and build-tools
+      - name: Ensure Android SDK platform, build-tools, NDK & CMake
         run: |
           if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
@@ -147,6 +147,11 @@ jobs:
               yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
                 "platforms;android-${COMPILE_SDK}" \
                 "build-tools;${COMPILE_SDK}.0.0" || true
+            fi
+            if [ ! -d "${ANDROID_HOME}/cmake/3.22.1" ]; then
+              yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+                "cmake;3.22.1" \
+                "ndk;27.2.12479018" || true
             fi
           fi
 
@@ -194,10 +199,17 @@ jobs:
       - name: Assemble Release APK
         run: |
           chmod +x gradlew
-          if ! ./gradlew :app:assembleRelease \
+          NATIVE_FLAG=""
+          if [ -d "${ANDROID_HOME:-}/cmake/3.22.1" ] && ls -d "${ANDROID_HOME:-}/ndk/"* >/dev/null 2>&1; then
+            NATIVE_FLAG="-PenableNativeScanner=true"
+            echo "Building with C++17 Native CV scanner (libtilefinder_scanner.so)"
+          else
+            echo "NDK/CMake unavailable — building with Kotlin CV v2.0 fallback"
+          fi
+          if ! ./gradlew :app:assembleRelease $NATIVE_FLAG \
             --no-daemon --parallel --build-cache --max-workers=4 --console=plain; then
             rm -rf ~/.gradle/caches/modules-2/metadata-* ~/.gradle/caches/modules-2/files-2.1/com.google.devtools.ksp || true
-            ./gradlew :app:assembleRelease \
+            ./gradlew :app:assembleRelease $NATIVE_FLAG \
               --no-daemon --parallel --refresh-dependencies --max-workers=4 --console=plain
           fi
 

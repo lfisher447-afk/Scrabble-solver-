@@ -49,6 +49,11 @@ class DictionaryRepository(private val context: Context) {
     @Volatile
     private var offlineDb: SQLiteDatabase? = null
 
+    private val nswlDefsLock = Any()
+
+    @Volatile
+    private var nswlDefinitions: Map<String, String>? = null
+
     private val onlineCache = ConcurrentHashMap<String, WordEntry>()
     private val onlineCacheFile by lazy { File(context.filesDir, ONLINE_CACHE_FILE) }
 
@@ -72,7 +77,8 @@ class DictionaryRepository(private val context: Context) {
             val newTwl = if (hasCustomTwl) {
                 loadTrieFromFile(customTwlFile)
             } else {
-                loadTrieFromAsset(TWL_ASSET, initialCapacity = 410_000)
+                loadTrieFromAsset(NSWL2023_ASSET, initialCapacity = 460_000)
+                    ?: loadTrieFromAsset(TWL_ASSET, initialCapacity = 410_000)
                     ?: buildTrie(loadBaseAssetWords(), embeddedTwl)
             }
 
@@ -86,7 +92,9 @@ class DictionaryRepository(private val context: Context) {
             val newWwf = if (hasCustomWwf) {
                 loadTrieFromFile(customWwfFile)
             } else {
-                loadTrieFromAsset(TWL_ASSET, initialCapacity = 410_000)?.also { trie ->
+                loadTrieFromAsset(NSWL2023_ASSET, initialCapacity = 460_000)?.also { trie ->
+                    embeddedWwf.forEach { trie.insert(it) }
+                } ?: loadTrieFromAsset(TWL_ASSET, initialCapacity = 410_000)?.also { trie ->
                     embeddedWwf.forEach { trie.insert(it) }
                 } ?: buildTrie(loadBaseAssetWords(), embeddedTwl, embeddedWwf)
             }
@@ -106,7 +114,7 @@ class DictionaryRepository(private val context: Context) {
                 twlCount = newTwl.size,
                 sowpodsCount = newSowpods.size,
                 wwfCount = newWwf.size,
-                definitionCount = KNOWN_DEFINITION_COUNT,
+                definitionCount = KNOWN_NSWL_DEF_COUNT,
                 etymologyCount = KNOWN_ETYMOLOGY_COUNT,
                 frequencyCount = freq.size,
                 offlineDbReady = dbAlreadyExtracted,
@@ -136,17 +144,22 @@ class DictionaryRepository(private val context: Context) {
         }
     }
 
-    /** Pre-warms the bundled compressed SQLite lexicon (110K definitions + 112K etymologies). */
+    /** Pre-warms the bundled NWL2023 definitions and compressed SQLite etymologies. */
     suspend fun warmOfflineDefinitions() = withContext(Dispatchers.IO) {
+        val nswlCount = ensureNswlDefinitionsLoaded().size
         val db = getOrOpenOfflineDb()
         if (db != null) {
             val (defCount, etyCount) = queryDbCounts(db)
             _stats.update {
                 it.copy(
                     offlineDbReady = true,
-                    definitionCount = if (defCount > 0) defCount else it.definitionCount,
+                    definitionCount = maxOf(nswlCount, if (defCount > 0) defCount else it.definitionCount),
                     etymologyCount = if (etyCount > 0) etyCount else it.etymologyCount
                 )
+            }
+        } else if (nswlCount > 0) {
+            _stats.update {
+                it.copy(definitionCount = nswlCount)
             }
         }
     }
@@ -195,17 +208,33 @@ class DictionaryRepository(private val context: Context) {
         val normalized = rawWord.trim().lowercase(Locale.ROOT)
         if (normalized.length < 2 || !normalized.all { it in 'a'..'z' }) return@withContext null
 
-        // 1. Curated built-in rich entries
+        // 1. Official NWL2023 / NSWL2023 definition (instant, authoritative Scrabble GO meaning + inflections)
+        val nswlRaw = ensureNswlDefinitionsLoaded()[normalized.uppercase(Locale.ROOT)]
+        val nswlEntry = nswlRaw?.let { NswlDefinitionParser.parse(normalized, it) }
+
+        // 2. Curated built-in rich entries (phonetics + examples + synonyms/antonyms)
         BuiltInDictionary.find(normalized)?.let { curated ->
-            return@withContext curated.copy(source = "Curated")
+            val mergedOrigin = curated.origin.ifBlank { nswlEntry?.origin.orEmpty() }
+            return@withContext curated.copy(
+                origin = mergedOrigin,
+                source = if (nswlEntry != null) "NWL2023 + Curated" else "Curated"
+            )
         }
 
-        // 2. Cached online entries
+        // 3. Cached online entries
         onlineCache[normalized]?.let { cached ->
             return@withContext cached
         }
 
-        // 3. Offline SQLite Webster lexicon with English stemming
+        // 4. Return official NWL2023 entry immediately (enriched with Webster etymology when available)
+        if (nswlEntry != null) {
+            val ety = getOrOpenOfflineDb()?.let { db ->
+                runCatching { queryEtymology(db, normalized) }.getOrNull()
+            }.orEmpty()
+            return@withContext if (ety.isNotBlank()) nswlEntry.copy(origin = ety) else nswlEntry
+        }
+
+        // 5. Offline SQLite Webster lexicon with English stemming
         val db = getOrOpenOfflineDb()
         var directOrigin = ""
         if (db != null) {
@@ -746,7 +775,36 @@ class DictionaryRepository(private val context: Context) {
         }
     }
 
+    private fun ensureNswlDefinitionsLoaded(): Map<String, String> {
+        nswlDefinitions?.let { return it }
+        synchronized(nswlDefsLock) {
+            nswlDefinitions?.let { return it }
+            return try {
+                val map = HashMap<String, String>(205_000)
+                context.assets.open(NSWL2023_DEFS_ASSET).use { stream ->
+                    GZIPInputStream(stream, 64 * 1024).use { gz ->
+                        BufferedReader(InputStreamReader(gz, Charsets.UTF_8), 64 * 1024).use { reader ->
+                            var line: String? = reader.readLine()
+                            while (line != null) {
+                                val tab = line.indexOf('\t')
+                                if (tab > 0) {
+                                    map[line.substring(0, tab)] = line.substring(tab + 1)
+                                }
+                                line = reader.readLine()
+                            }
+                        }
+                    }
+                }
+                map.also { nswlDefinitions = it }
+            } catch (_: Exception) {
+                emptyMap<String, String>().also { nswlDefinitions = it }
+            }
+        }
+    }
+
     companion object {
+        private const val NSWL2023_ASSET = "nswl2023_words.txt"
+        private const val NSWL2023_DEFS_ASSET = "nswl2023_defs.txt.gz"
         private const val TWL_ASSET = "twl_words.txt"
         private const val SOWPODS_ASSET = "sowpods_words.txt"
         private const val FREQUENCY_ASSET = "frequency.txt"
@@ -754,6 +812,7 @@ class DictionaryRepository(private val context: Context) {
         private const val ONLINE_CACHE_FILE = "online_dict_cache.json"
         private const val MAX_ONLINE_CACHE_ENTRIES = 200
         private const val MIN_OFFLINE_DB_BYTES = 1024L * 1024L
+        private const val KNOWN_NSWL_DEF_COUNT = 195_747
         private const val KNOWN_DEFINITION_COUNT = 110_474
         private const val KNOWN_ETYMOLOGY_COUNT = 112_748
         private val OFFLINE_DB_PARTS = listOf(

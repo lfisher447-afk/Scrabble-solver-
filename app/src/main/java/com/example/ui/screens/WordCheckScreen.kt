@@ -78,7 +78,7 @@ fun WordCheckScreen(viewModel: TileFinderViewModel) {
             color = MaterialTheme.colorScheme.onBackground
         )
         Text(
-            text = "Instant multi-dictionary lookup: Scrabble GO (TWL), SOWPODS (CSW) & WWF",
+            text = "Instant multi-dictionary lookup: Scrabble GO (NWL2023), SOWPODS (CSW) & WWF",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -236,7 +236,7 @@ fun WordCheckScreen(viewModel: TileFinderViewModel) {
 
                     // Large VALID / INVALID verdict cards for all 3 dictionaries
                     VerdictCard(
-                        title = "Scrabble GO / US (TWL)",
+                        title = "Scrabble GO (NWL2023)",
                         subtitle = "North American tournament lexicon (NWL)",
                         word = res.word,
                         isValid = res.validInTwl,

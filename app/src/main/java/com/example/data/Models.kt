@@ -1,13 +1,13 @@
 package com.example.data
 
 enum class GameMode(val label: String, val shortLabel: String, val bingoBonus: Int, val totalTiles: Int) {
-    SCRABBLE_US("Scrabble GO (TWL)", "TWL", 50, 100),
+    SCRABBLE_US("Scrabble GO (NWL2023)", "NWL23", 50, 100),
     SCRABBLE_UK("SOWPODS (CSW)", "CSW", 50, 100),
     WWF("Words With Friends", "WWF", 35, 104)
 }
 
 enum class DictionarySlot(val displayName: String, val fileName: String) {
-    TWL("US TWL / NWL2023", "custom_twl.txt"),
+    TWL("Scrabble GO (NWL2023 / NSWL23)", "custom_twl.txt"),
     SOWPODS("UK SOWPODS / CSW21", "custom_csw.txt"),
     WWF("Words With Friends", "custom_wwf.txt")
 }

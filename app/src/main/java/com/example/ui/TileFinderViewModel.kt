@@ -32,6 +32,7 @@ import com.example.data.UpdateCheckState
 import com.example.data.UpdateChecker
 import com.example.data.WordCheckResult
 import com.example.data.WordEntry
+import com.example.domain.solver.BoardCvMath
 import com.example.domain.solver.BoardSolverEngine
 import com.example.domain.solver.NormalizedQuad
 import com.example.domain.solver.OcrBoardScanner
@@ -777,11 +778,41 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun openScanReview() {
-        if (_scanDebugData.value != null) _showScanReview.value = true
+        _showScanReview.value = true
     }
 
     fun dismissScanReview() {
         _showScanReview.value = false
+    }
+
+    fun applySuggestedCellFix(row: Int, col: Int, letter: Char) {
+        val clean = letter.uppercaseChar()
+        if (clean !in 'A'..'Z') return
+        setBoardCellTile(row, col, clean, isBlank = false)
+        _scanDebugData.update { dbg ->
+            dbg ?: return@update null
+            val nextBoard = _boardState.value.tiles
+            val nextAmb = _boardState.value.ambiguousCells - (row to col)
+            val nextSuggestions = BoardCvMath.suggestCrosswordFixes(
+                board = nextBoard,
+                ambiguousCells = nextAmb,
+                trie = dictionaryRepo.getTrie(_gameMode.value)
+            )
+            dbg.copy(
+                boardCells = dbg.boardCells.map { cell ->
+                    if (cell.row == row && cell.col == col) {
+                        cell.copy(
+                            letter = clean,
+                            isBlank = false,
+                            occupancyConfidence = 100,
+                            isAmbiguous = false
+                        )
+                    } else cell
+                },
+                suggestedBoardFixes = nextSuggestions
+            )
+        }
+        emitMessage("Updated ${'A' + row}${col + 1} → $clean (NWL2023 verified)")
     }
 
     fun updateRackSlotLetter(slotIndex: Int, letter: Char?) {
@@ -855,7 +886,14 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
         if (!isRescan && (scan.tilesDetected > 0 || scan.detectedRack.isNotEmpty())) {
             pushUndo("Screenshot import")
         }
-        _scanDebugData.value = scan.debugData
+        val suggestedFixes = scan.debugData?.let {
+            BoardCvMath.suggestCrosswordFixes(
+                board = scan.board,
+                ambiguousCells = scan.ambiguousCells,
+                trie = dictionaryRepo.getTrie(_gameMode.value)
+            )
+        }.orEmpty()
+        _scanDebugData.value = scan.debugData?.copy(suggestedBoardFixes = suggestedFixes)
         _boardState.update { state ->
             val nextBonus = if (modeChanged && scan.detectedMode != null) {
                 BoardLayout.cloneBonusGrid(BoardLayout.getStandardBoard(scan.detectedMode))

@@ -288,4 +288,85 @@ class SolverEngineUnitTest {
         assertTrue("Rack right crop (${rackCrop[2]}) must exclude point subscript", rackCrop[2] <= 80)
         assertTrue("Rack bottom crop (${rackCrop[3]}) must exclude bottom bevel/subscript", rackCrop[3] <= 98)
     }
+
+    @Test
+    fun nswlDefinitionParser_parsesOfficialPosCrossRefsAndInflections() {
+        val entry = com.example.data.NswlDefinitionParser.parse(
+            "FIZZ",
+            "to make a hissing sound [v FIZZED, FIZZES, FIZZING] : FIZZER [n]"
+        )
+        assertEquals("fizz", entry.word)
+        assertEquals("NWL2023 Official", entry.source)
+        assertEquals("verb", entry.meanings.first().partOfSpeech)
+        assertEquals("To make a hissing sound", entry.meanings.first().definitions.first().definition)
+        assertTrue(entry.meanings.first().definitions.first().example!!.contains("FIZZED"))
+        assertTrue(entry.meanings.first().definitions.first().example!!.contains("FIZZER"))
+
+        val crossRef = com.example.data.NswlDefinitionParser.parse("AM", "<be=v> [v]")
+        assertEquals("Form of BE (verb)", crossRef.stemNote)
+
+        val braceRef = com.example.data.NswlDefinitionParser.parseShortDefinition("an {advertisement=n} [n ADS]")
+        assertEquals("An advertisement", braceRef)
+    }
+
+    @Test
+    fun boardCvMath_sobelBradleyHomographyAndValleysWorkAccurately() {
+        // 1. Sobel detects sharp vertical edge in colEdge
+        val w = 10
+        val h = 10
+        val luma = FloatArray(w * h) { idx -> if (idx % w < 5) 20f else 220f }
+        val (rowEdge, colEdge) = com.example.domain.solver.BoardCvMath.computeSobelEdgeMaps(luma, w, h)
+        assertTrue(colEdge[5 * w + 4] > 500f)
+        assertEquals(0f, rowEdge[5 * w + 4], 0.01f)
+
+        // 2. Bradley-Roth separates dark stroke against uneven bright gradient
+        val gw = 24
+        val gh = 24
+        val grad = FloatArray(gw * gh) { idx ->
+            val x = idx % gw
+            val y = idx / gw
+            if (x in 10..13 && y in 6..18) 35f else 170f + x * 3f
+        }
+        val mask = com.example.domain.solver.BoardCvMath.adaptiveThresholdBradley(grad, gw, gh)
+        assertTrue(mask[12 * gw + 11])
+        assertFalse(mask[2 * gw + 2])
+
+        // 3. Valley splitter snaps cut to low-density seam between touching tiles
+        val profile = FloatArray(200) { 0.9f }
+        for (x in 96..102) profile[x] = 0.25f // seam near x=99
+        val spans = com.example.domain.solver.BoardCvMath.splitSpanAtValleys(profile, 0, 199, 2)
+        assertEquals(2, spans.size)
+        assertTrue("Expected cut inside valley [96..102], got ${spans[0].end}", spans[0].end in 96..102)
+
+        // 4. DLT homography maps identity square accurately
+        val dst = floatArrayOf(0f, 0f, 100f, 0f, 100f, 100f, 0f, 100f)
+        val src = floatArrayOf(10f, 20f, 110f, 20f, 110f, 120f, 10f, 120f)
+        val H = com.example.domain.solver.BoardCvMath.solveHomography(dst, src)
+        assertNotNull(H)
+        assertEquals(10.0, H!![2], 0.01)
+        assertEquals(20.0, H[5], 0.01)
+    }
+
+    @Test
+    fun boardCvMath_suggestsValidCrosswordFixesForAmbiguousCells() {
+        val trie = WordTrie().apply {
+            insert("CAT")
+            insert("BAT")
+            insert("CART")
+            insert("DOT")
+        }
+        val board = BoardLayout.emptyTileGrid()
+        board[7][7] = BoardCell('C')
+        board[7][8] = BoardCell('O') // misread A as O
+        board[7][9] = BoardCell('T')
+        val fixes = com.example.domain.solver.BoardCvMath.suggestCrosswordFixes(
+            board = board,
+            ambiguousCells = setOf(7 to 8),
+            trie = trie
+        )
+        val sug = fixes[7 to 8]
+        assertNotNull(sug)
+        assertTrue(sug!!.suggestedLetters.contains('A'))
+        assertEquals("C_T", sug.contextWord)
+    }
 }

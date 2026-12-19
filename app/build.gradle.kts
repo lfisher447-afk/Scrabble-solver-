@@ -63,6 +63,24 @@ android {
     compose = true
     buildConfig = true
   }
+  val enableNativeScanner =
+    providers.gradleProperty("enableNativeScanner").map { it.toBoolean() }.getOrElse(false)
+  if (enableNativeScanner) {
+    defaultConfig {
+      externalNativeBuild {
+        cmake {
+          cppFlags += listOf("-std=c++17", "-O3")
+          abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+      }
+    }
+    externalNativeBuild {
+      cmake {
+        path = file("src/main/cpp/CMakeLists.txt")
+        version = "3.22.1"
+      }
+    }
+  }
   testOptions { unitTests { isIncludeAndroidResources = true } }
   dependenciesInfo {
     includeInApk = false

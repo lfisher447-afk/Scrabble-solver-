@@ -58,7 +58,12 @@ data class ScanDebugData(
     val alignmentConfidence: Int,
     val rackConfidence: Int,
     val overallConfidence: Int,
-    val debugLogSummary: String = ""
+    val debugLogSummary: String = "",
+    val warpedBoardPreview: Bitmap? = null,
+    val engineLabel: String = NativeBoardScanner.engineLabel,
+    val engineVersion: String = NativeBoardScanner.engineVersion,
+    val stageTimingsMs: Map<String, Long> = emptyMap(),
+    val suggestedBoardFixes: Map<Pair<Int, Int>, AmbiguousCellSuggestion> = emptyMap()
 )
 
 data class OcrScanResult(
@@ -174,7 +179,17 @@ object OcrBoardScanner {
             logBuf.append(line)
         }
 
-        val detectedCandidate = if (manualQuad == null) detectBoardCandidate(bitmap) else null
+        val stageTimings = linkedMapOf<String, Long>()
+        val tDetectStart = System.currentTimeMillis()
+        val nativeCandidate = if (manualQuad == null) NativeBoardScanner.detectBoardRect(bitmap) else null
+        val detectedCandidate = if (manualQuad == null) {
+            nativeCandidate ?: detectBoardCandidate(bitmap)
+        } else {
+            null
+        }
+        val activeEngine = if (nativeCandidate != null) "C++17 Native CV" else "Kotlin CV v2.0"
+        stageTimings["Grid Detect"] = System.currentTimeMillis() - tDetectStart
+
         val quad = manualQuad ?: NormalizedQuad.fromRect(
             left = detectedCandidate!!.left,
             top = detectedCandidate.top,
@@ -191,20 +206,31 @@ object OcrBoardScanner {
             (max(quad.topRight.x, quad.bottomRight.x) * bitmap.width).roundToInt(),
             (max(quad.bottomLeft.y, quad.bottomRight.y) * bitmap.height).roundToInt()
         )
+        logLine("Engine=$activeEngine (${NativeBoardScanner.engineVersion})")
         logLine("Image=${bitmap.width}x${bitmap.height} exif=$exifNote mode=${if (manualQuad != null) "MANUAL_QUAD" else "AUTO_GRID"}")
-        logLine("BoardRect=[${boardRectPx.left},${boardRectPx.top},${boardRectPx.right},${boardRectPx.bottom}] align=${alignmentConf}%")
+        logLine("BoardRect=[${boardRectPx.left},${boardRectPx.top},${boardRectPx.right},${boardRectPx.bottom}] align=${alignmentConf}% (${stageTimings["Grid Detect"]}ms)")
 
+        val tWarpStart = System.currentTimeMillis()
         val warpedBoard = warpQuadToSquare(bitmap, quad, WARP_SIZE)
+        stageTimings["Perspective Warp"] = System.currentTimeMillis() - tWarpStart
         val detectedMode = detectGameModeFromWarpedBoard(warpedBoard)
 
         // Step 1: Classify occupancy across all 225 cells with inner padding & badge masking
+        val tOccStart = System.currentTimeMillis()
         val grid = BoardLayout.emptyTileGrid()
         val occupied = mutableListOf<OccupiedCellWork>()
+        val nativeCells = NativeBoardScanner.analyzeCells(warpedBoard)
+        val cellOccLookup = nativeCells?.associateBy { it.row to it.col }
         for (r in 0 until SIZE) {
             for (c in 0 until SIZE) {
                 val cellX = c * CELL_PX
                 val cellY = r * CELL_PX
-                val occ = analyzeCellOccupancy(warpedBoard, cellX, cellY, CELL_PX)
+                val nativeCell = cellOccLookup?.get(r to c)
+                val occ = if (nativeCell != null) {
+                    OccupancyResult(nativeCell.isOccupied, nativeCell.occupancyConfidence)
+                } else {
+                    analyzeCellOccupancy(warpedBoard, cellX, cellY, CELL_PX)
+                }
                 if (occ.isOccupied) {
                     val rawCellCrop = Bitmap.createBitmap(warpedBoard, cellX, cellY, CELL_PX, CELL_PX)
                     val inner = BoardScanGeometry.computeCellInnerCrop(CELL_PX)
@@ -217,7 +243,8 @@ object OcrBoardScanner {
                     )
                     val binarized = binarizeGlyph(glyphCrop, strictThreshold = false)
                     val inkRatio = measureInkRatio(binarized)
-                    val isLikelyBlank = inkRatio < 0.030f && occ.confidence >= 60
+                    val isLikelyBlank = (nativeCell?.isLikelyBlank == true) ||
+                        (inkRatio < 0.030f && occ.confidence >= 60)
                     occupied.add(
                         OccupiedCellWork(
                             row = r,
@@ -233,6 +260,8 @@ object OcrBoardScanner {
                 }
             }
         }
+        stageTimings["Cell Analysis"] = System.currentTimeMillis() - tOccStart
+        val tOcrStart = System.currentTimeMillis()
 
         // Step 2: OCR all non-blank occupied board tiles via spaced contact sheet + retry pass
         val nonBlankCells = occupied.filterNot { it.isLikelyBlank }
@@ -296,7 +325,14 @@ object OcrBoardScanner {
             )
         }
 
-        // Recycle temporary warped & glyph bitmaps (keep rawCellCrop for debug thumbnails)
+        stageTimings["Board OCR"] = System.currentTimeMillis() - tOcrStart
+
+        // Save compact 450x450 canonical warped board preview for Dedicated Board Scanner Studio
+        val warpedPreview = runCatching {
+            Bitmap.createScaledBitmap(warpedBoard, 450, 450, true)
+        }.getOrNull()
+
+        // Recycle temporary warped & glyph bitmaps (keep rawCellCrop & preview for review studio)
         nonBlankCells.forEach {
             it.glyphCrop.recycle()
             it.binarizedGlyph.recycle()
@@ -308,6 +344,7 @@ object OcrBoardScanner {
         warpedBoard.recycle()
 
         // Step 3: Dedicated 7-tile rack slicing strictly BELOW the detected board bottom
+        val tRackStart = System.currentTimeMillis()
         val boardBottomPx = (max(quad.bottomLeft.y, quad.bottomRight.y) * bitmap.height).roundToInt()
         val rackSearchTop = (boardBottomPx + 4).coerceIn(0, (bitmap.height * 0.90f).toInt())
         val rackSearchBottom = (bitmap.height * 0.97f).roundToInt().coerceAtLeast(rackSearchTop + 16)
@@ -317,6 +354,7 @@ object OcrBoardScanner {
             searchBottom = rackSearchBottom,
             logSink = ::logLine
         )
+        stageTimings["Rack Slice + OCR"] = System.currentTimeMillis() - tRackStart
 
         val avgBoardTileConf = if (detectedCount > 0) {
             recognizedConfidenceSum / detectedCount
@@ -368,7 +406,11 @@ object OcrBoardScanner {
             alignmentConfidence = alignmentConf,
             rackConfidence = rackResult.rackConfidence,
             overallConfidence = overallConf,
-            debugLogSummary = logBuf.toString()
+            debugLogSummary = logBuf.toString(),
+            warpedBoardPreview = warpedPreview,
+            engineLabel = activeEngine,
+            engineVersion = NativeBoardScanner.engineVersion,
+            stageTimingsMs = stageTimings
         )
 
         return Result.success(
@@ -461,16 +503,8 @@ object OcrBoardScanner {
             adWhiteOrBlackRow[y] = extremeCnt.toFloat() / workW
         }
 
-        // Compute horizontal & vertical edge maps
-        val rowEdgeMap = FloatArray(workW * workH)
-        val colEdgeMap = FloatArray(workW * workH)
-        for (y in 1 until workH - 1) {
-            val rowOff = y * workW
-            for (x in 1 until workW - 1) {
-                rowEdgeMap[rowOff + x] = abs(lumaMap[rowOff + workW + x] - lumaMap[rowOff - workW + x])
-                colEdgeMap[rowOff + x] = abs(lumaMap[rowOff + x + 1] - lumaMap[rowOff + x - 1])
-            }
-        }
+        // Compute Sobel 3x3 directional horizontal & vertical edge maps
+        val (rowEdgeMap, colEdgeMap) = BoardCvMath.computeSobelEdgeMaps(lumaMap, workW, workH)
 
         // Search candidate squares representing a 15x15 portrait board (86%..100% width)
         val minTop = (workH * 0.05f).roundToInt()
@@ -640,6 +674,10 @@ object OcrBoardScanner {
 
     private fun warpQuadToSquare(source: Bitmap, quad: NormalizedQuad, size: Int): Bitmap {
         val dst = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        // Prefer zero-copy C++17 DLT homography warp when native library is loaded
+        if (NativeBoardScanner.warpBoardQuad(source, quad, dst)) {
+            return dst
+        }
         val canvas = Canvas(dst)
         val srcPts = quad.asFloatArray(source.width, source.height)
         val dstPts = floatArrayOf(
@@ -734,36 +772,35 @@ object OcrBoardScanner {
         val pixels = IntArray(w * h)
         glyphCrop.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        // Estimate tile face brightness using the upper quartile of non-badge pixels
-        val lumas = ArrayList<Float>(w * h)
-        for (p in pixels) {
-            val r = Color.red(p)
-            val g = Color.green(p)
-            val b = Color.blue(p)
-            if (BoardScanGeometry.classifyPixel(r, g, b) == PixelClass.FLOATING_BADGE) continue
-            lumas.add(BoardScanGeometry.rgbLuma(r, g, b))
-        }
-        lumas.sort()
-        val bgLuma = if (lumas.isNotEmpty()) lumas[(lumas.size * 0.78f).toInt().coerceIn(0, lumas.lastIndex)] else 210f
-        val threshold = if (strictThreshold) {
-            (bgLuma * 0.56f).coerceIn(72f, 138f)
-        } else {
-            (bgLuma * 0.66f).coerceIn(85f, 155f)
-        }
-
-        val outPixels = IntArray(w * h)
+        val gray = FloatArray(w * h)
+        val isBadge = BooleanArray(w * h)
         for (i in pixels.indices) {
             val p = pixels[i]
             val r = Color.red(p)
             val g = Color.green(p)
             val b = Color.blue(p)
-            val cls = BoardScanGeometry.classifyPixel(r, g, b)
-            val luma = BoardScanGeometry.rgbLuma(r, g, b)
-            outPixels[i] = when {
-                cls == PixelClass.FLOATING_BADGE -> Color.WHITE // Mask out blue score pills!
-                luma < threshold -> Color.BLACK
-                else -> Color.WHITE
+            if (BoardScanGeometry.classifyPixel(r, g, b) == PixelClass.FLOATING_BADGE) {
+                isBadge[i] = true
+                gray[i] = 240f
+            } else {
+                gray[i] = BoardScanGeometry.rgbLuma(r, g, b)
             }
+        }
+
+        // Bradley-Roth integral-image adaptive thresholding handles uneven shading & drop shadows
+        val sensitivity = if (strictThreshold) 0.24f else 0.17f
+        val maxInkLuma = if (strictThreshold) 150f else 182f
+        val inkMask = BoardCvMath.adaptiveThresholdBradley(
+            gray = gray,
+            w = w,
+            h = h,
+            sensitivity = sensitivity,
+            maxInkLuma = maxInkLuma
+        )
+
+        val outPixels = IntArray(w * h)
+        for (i in pixels.indices) {
+            outPixels[i] = if (!isBadge[i] && inkMask[i]) Color.BLACK else Color.WHITE
         }
 
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -904,96 +941,111 @@ object OcrBoardScanner {
         val safeTop = searchTop.coerceIn(0, bitmap.height - 1)
         val safeBottom = searchBottom.coerceIn(safeTop + 1, bitmap.height)
         val height = safeBottom - safeTop
-
-        // Step 1: Project warm tile-face density across rows to isolate the exact rack tile band
-        val rowTileRatio = FloatArray(height)
         val xMargin = (w * 0.02f).roundToInt()
         val xEnd = (w * 0.98f).roundToInt().coerceAtLeast(xMargin + 1)
-        for (y in safeTop until safeBottom step 2) {
-            var tilePx = 0
-            var totalPx = 0
-            for (x in xMargin until xEnd step 4) {
-                val p = bitmap.getPixel(x, y)
-                if (BoardScanGeometry.isTileFaceColor(Color.red(p), Color.green(p), Color.blue(p))) {
-                    tilePx++
+
+        val nativeRack = NativeBoardScanner.segmentRack(bitmap, safeTop, safeBottom)
+        val bandTop: Int
+        val bandBottom: Int
+        val bandH: Int
+        val spans: List<IntSpan>
+        val rackBounds: Rect
+
+        if (nativeRack != null) {
+            bandTop = nativeRack.bounds.top.coerceIn(0, bitmap.height - 2)
+            bandBottom = nativeRack.bounds.bottom.coerceIn(bandTop + 10, bitmap.height)
+            bandH = bandBottom - bandTop
+            spans = nativeRack.spans
+            rackBounds = nativeRack.bounds
+        } else {
+            // Step 1: Project warm tile-face density across rows to isolate the exact rack tile band
+            val rowTileRatio = FloatArray(height)
+            for (y in safeTop until safeBottom step 2) {
+                var tilePx = 0
+                var totalPx = 0
+                for (x in xMargin until xEnd step 4) {
+                    val p = bitmap.getPixel(x, y)
+                    if (BoardScanGeometry.isTileFaceColor(Color.red(p), Color.green(p), Color.blue(p))) {
+                        tilePx++
+                    }
+                    totalPx++
                 }
-                totalPx++
+                val ratio = if (totalPx > 0) tilePx.toFloat() / totalPx else 0f
+                rowTileRatio[y - safeTop] = ratio
+                if (y - safeTop + 1 < rowTileRatio.size) rowTileRatio[y - safeTop + 1] = ratio
             }
-            val ratio = if (totalPx > 0) tilePx.toFloat() / totalPx else 0f
-            rowTileRatio[y - safeTop] = ratio
-            if (y - safeTop + 1 < rowTileRatio.size) rowTileRatio[y - safeTop + 1] = ratio
-        }
 
-        val smoothedRows = BoardScanGeometry.smooth1D(rowTileRatio, 4)
-        var peakRow = -1
-        var peakVal = 0f
-        for (i in smoothedRows.indices) {
-            if (smoothedRows[i] > peakVal) {
-                peakVal = smoothedRows[i]
-                peakRow = i
-            }
-        }
-
-        if (peakRow < 0 || peakVal < 0.25f) {
-            return RackScanResult(
-                rack = "",
-                letterCount = 0,
-                blankCount = 0,
-                confidenceNote = "No rack strip found below the board. Try manual crop or Rack scan.",
-                rackTiles = emptyList(),
-                rackConfidence = 0
-            ) to null
-        }
-
-        val bandThresh = (peakVal * 0.45f).coerceAtLeast(0.18f)
-        var bandTopLocal = peakRow
-        while (bandTopLocal > 0 && smoothedRows[bandTopLocal] >= bandThresh) bandTopLocal--
-        var bandBottomLocal = peakRow
-        while (bandBottomLocal < smoothedRows.lastIndex && smoothedRows[bandBottomLocal] >= bandThresh) bandBottomLocal++
-
-        val bandTop = (safeTop + bandTopLocal).coerceIn(0, bitmap.height - 2)
-        val bandBottom = (safeTop + bandBottomLocal).coerceIn(bandTop + 10, bitmap.height)
-        val bandH = bandBottom - bandTop
-
-        // Step 2: Project warm tile-face density across columns to slice individual tiles
-        val colTileRatio = FloatArray(w)
-        for (x in 0 until w) {
-            var tilePx = 0
-            var totalPx = 0
-            for (y in bandTop until bandBottom step max(1, bandH / 24)) {
-                val p = bitmap.getPixel(x, y)
-                if (BoardScanGeometry.isTileFaceColor(Color.red(p), Color.green(p), Color.blue(p))) {
-                    tilePx++
+            val smoothedRows = BoardScanGeometry.smooth1D(rowTileRatio, 4)
+            var peakRow = -1
+            var peakVal = 0f
+            for (i in smoothedRows.indices) {
+                if (smoothedRows[i] > peakVal) {
+                    peakVal = smoothedRows[i]
+                    peakRow = i
                 }
-                totalPx++
             }
-            colTileRatio[x] = if (totalPx > 0) tilePx.toFloat() / totalPx else 0f
+
+            if (peakRow < 0 || peakVal < 0.25f) {
+                return RackScanResult(
+                    rack = "",
+                    letterCount = 0,
+                    blankCount = 0,
+                    confidenceNote = "No rack strip found below the board. Try manual crop or Rack scan.",
+                    rackTiles = emptyList(),
+                    rackConfidence = 0
+                ) to null
+            }
+
+            val bandThresh = (peakVal * 0.45f).coerceAtLeast(0.18f)
+            var bandTopLocal = peakRow
+            while (bandTopLocal > 0 && smoothedRows[bandTopLocal] >= bandThresh) bandTopLocal--
+            var bandBottomLocal = peakRow
+            while (bandBottomLocal < smoothedRows.lastIndex && smoothedRows[bandBottomLocal] >= bandThresh) bandBottomLocal++
+
+            bandTop = (safeTop + bandTopLocal).coerceIn(0, bitmap.height - 2)
+            bandBottom = (safeTop + bandBottomLocal).coerceIn(bandTop + 10, bitmap.height)
+            bandH = bandBottom - bandTop
+
+            // Step 2: Project warm tile-face density across columns to slice individual tiles
+            val colTileRatio = FloatArray(w)
+            for (x in 0 until w) {
+                var tilePx = 0
+                var totalPx = 0
+                for (y in bandTop until bandBottom step max(1, bandH / 24)) {
+                    val p = bitmap.getPixel(x, y)
+                    if (BoardScanGeometry.isTileFaceColor(Color.red(p), Color.green(p), Color.blue(p))) {
+                        tilePx++
+                    }
+                    totalPx++
+                }
+                colTileRatio[x] = if (totalPx > 0) tilePx.toFloat() / totalPx else 0f
+            }
+
+            spans = BoardScanGeometry.segmentRackSpans(
+                colTileRatio = colTileRatio,
+                minX = xMargin,
+                maxX = min(w - 1, xEnd),
+                threshold = 0.30f
+            )
+
+            if (spans.isEmpty()) {
+                return RackScanResult(
+                    rack = "",
+                    letterCount = 0,
+                    blankCount = 0,
+                    confidenceNote = "Rack detected but individual tiles couldn't be separated.",
+                    rackTiles = emptyList(),
+                    rackConfidence = 15
+                ) to Rect(xMargin, bandTop, xEnd, bandBottom)
+            }
+
+            rackBounds = Rect(
+                spans.first().start.coerceAtLeast(0),
+                bandTop,
+                spans.last().end.coerceAtMost(bitmap.width),
+                bandBottom
+            )
         }
-
-        val spans = BoardScanGeometry.segmentRackSpans(
-            colTileRatio = colTileRatio,
-            minX = xMargin,
-            maxX = min(w - 1, xEnd),
-            threshold = 0.30f
-        )
-
-        if (spans.isEmpty()) {
-            return RackScanResult(
-                rack = "",
-                letterCount = 0,
-                blankCount = 0,
-                confidenceNote = "Rack detected but individual tiles couldn't be separated.",
-                rackTiles = emptyList(),
-                rackConfidence = 15
-            ) to Rect(xMargin, bandTop, xEnd, bandBottom)
-        }
-
-        val rackBounds = Rect(
-            spans.first().start.coerceAtLeast(0),
-            bandTop,
-            spans.last().end.coerceAtMost(bitmap.width),
-            bandBottom
-        )
         val spanSummary = spans.joinToString(",") { "[${it.start}..${it.end}]" }
         logSink("RackBounds=[${rackBounds.left},${rackBounds.top},${rackBounds.right},${rackBounds.bottom}] spans(${spans.size})=$spanSummary")
 

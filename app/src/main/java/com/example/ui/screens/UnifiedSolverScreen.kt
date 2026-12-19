@@ -106,8 +106,8 @@ import com.example.ui.components.ScrabbleBoardGrid
 import com.example.ui.components.ScrabbleGoRackTray
 import com.example.ui.components.TactileLetterTile
 import com.example.ui.components.bonusSquareColor
+import com.example.ui.sheets.DedicatedScannerDialog
 import com.example.ui.sheets.MoveDetailSheet
-import com.example.ui.sheets.ScanReviewSheet
 import com.example.ui.sheets.SettingsSheet
 import com.example.ui.sheets.TileTrackerSheet
 import com.example.ui.sheets.WordToolTab
@@ -216,8 +216,8 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                                 }
                             }
                             Text(
-                                text = if (dictStats.isLoading) "Building compact Trie lexicon…"
-                                else "${formatCompact(dictStats.twlCount)} TWL · ${formatCompact(dictStats.sowpodsCount)} CSW · ${formatCompact(dictStats.definitionCount)} Defs",
+                                text = if (dictStats.isLoading) "Loading NWL2023 Trie lexicon…"
+                                else "${formatCompact(dictStats.twlCount)} NWL23 · ${formatCompact(dictStats.sowpodsCount)} CSW · ${formatCompact(dictStats.definitionCount)} Defs",
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontSize = 10.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -227,6 +227,17 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                         }
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { viewModel.openScanReview() },
+                                modifier = Modifier.testTag("open_scanner_studio_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.DocumentScanner,
+                                    contentDescription = "Open dedicated board scanner studio",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+
                             IconButton(
                                 onClick = { showTileTracker = true },
                                 modifier = Modifier.testTag("open_tile_tracker_button")
@@ -1173,19 +1184,25 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
     }
 
     if (showScanReview) {
-        scanDebugData?.let { dbg ->
-            ScanReviewSheet(
-                debugData = dbg,
-                isRescanning = state.isScanningOcr,
-                onRescanWithQuad = { quad -> viewModel.rescanWithManualQuad(quad) },
-                onEditBoardCell = { r, c ->
-                    viewModel.dismissScanReview()
-                    viewModel.selectBoardCell(r, c)
-                },
-                onEditRackSlot = { slot, letter -> viewModel.updateRackSlotLetter(slot, letter) },
-                onDismiss = { viewModel.dismissScanReview() }
-            )
-        }
+        DedicatedScannerDialog(
+            debugData = scanDebugData,
+            isScanning = state.isScanningOcr,
+            statusMessage = state.ocrMessage,
+            onPickScreenshot = {
+                photoPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onRescanWithQuad = { quad -> viewModel.rescanWithManualQuad(quad) },
+            onApplyCellSuggestion = { r, c, ch -> viewModel.applySuggestedCellFix(r, c, ch) },
+            onEditBoardCell = { r, c ->
+                viewModel.dismissScanReview()
+                viewModel.selectBoardCell(r, c)
+            },
+            onEditRackSlot = { slot, letter -> viewModel.updateRackSlotLetter(slot, letter) },
+            onApplyAndClose = { viewModel.dismissScanReview() },
+            onDismiss = { viewModel.dismissScanReview() }
+        )
     }
 
     if (showSettings) {

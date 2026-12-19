@@ -235,19 +235,21 @@ object BoardScanGeometry {
             expectedSingleW
         }
 
-        // Split any merged spans (e.g., 2, 3, or 7 touching tiles with shadows) into individual slots
+        // Split any merged spans (e.g., 2, 3, or 7 touching tiles with shadows) at density valleys
         val splitSpans = mutableListOf<IntSpan>()
         for (span in filtered) {
             val count = (span.length / estTileW).roundToInt().coerceIn(1, MAX_RACK_TILES)
             if (count == 1) {
                 splitSpans.add(span)
             } else {
-                val pieceW = span.length.toFloat() / count
-                for (i in 0 until count) {
-                    val s = (span.start + i * pieceW).roundToInt()
-                    val e = (span.start + (i + 1) * pieceW).roundToInt()
-                    if (e > s + 3) splitSpans.add(IntSpan(s, e))
-                }
+                splitSpans.addAll(
+                    BoardCvMath.splitSpanAtValleys(
+                        colTileRatio = colTileRatio,
+                        start = span.start,
+                        end = span.end,
+                        tileCount = count
+                    )
+                )
             }
         }
 
