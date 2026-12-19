@@ -32,8 +32,11 @@ import com.example.data.UpdateChecker
 import com.example.data.WordCheckResult
 import com.example.data.WordEntry
 import com.example.domain.solver.BoardSolverEngine
+import com.example.domain.solver.NormalizedQuad
 import com.example.domain.solver.OcrBoardScanner
+import com.example.domain.solver.OcrScanResult
 import com.example.domain.solver.QueensSolver
+import com.example.domain.solver.ScanDebugData
 import com.example.domain.solver.SpellingBeeSolver
 import com.example.domain.solver.UnscramblerEngine
 import com.example.domain.solver.WordleSlot
@@ -82,6 +85,8 @@ data class BoardUiState(
     val isScanningOcr: Boolean = false,
     val ocrMessage: String? = null,
     val lastScanConfidence: Int? = null,
+    val ambiguousCells: Set<Pair<Int, Int>> = emptySet(),
+    val hasScanDebug: Boolean = false,
     val autoSuggest: Boolean = true,
     val canUndo: Boolean = false
 ) {
@@ -188,6 +193,13 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
         TileBagTracker.computeSnapshot(BoardLayout.emptyTileGrid(), "", GameMode.SCRABBLE_US)
     )
     val tileBag: StateFlow<TileBagSnapshot> = _tileBag.asStateFlow()
+
+    // --- Scan Debug & Review Sheet ---
+    private val _scanDebugData = MutableStateFlow<ScanDebugData?>(null)
+    val scanDebugData: StateFlow<ScanDebugData?> = _scanDebugData.asStateFlow()
+
+    private val _showScanReview = MutableStateFlow(false)
+    val showScanReview: StateFlow<Boolean> = _showScanReview.asStateFlow()
 
     // --- Move Inspection Sheet ---
     private val _inspectedMove = MutableStateFlow<MoveInspectionState?>(null)
@@ -443,7 +455,23 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
                 tiles = next,
                 version = state.version + 1,
                 selectedMove = null,
+                ambiguousCells = state.ambiguousCells - (row to col),
                 canUndo = undoStack.isNotEmpty()
+            )
+        }
+        // Keep debug cell thumbnail label in sync when user edits a cell manually
+        _scanDebugData.update { dbg ->
+            dbg?.copy(
+                boardCells = dbg.boardCells.map { cell ->
+                    if (cell.row == row && cell.col == col) {
+                        cell.copy(
+                            letter = letter?.uppercaseChar(),
+                            isBlank = isBlank,
+                            isAmbiguous = false,
+                            occupancyConfidence = 100
+                        )
+                    } else cell
+                }
             )
         }
         refreshTileBag()
@@ -539,9 +567,13 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
                 selectedMove = null,
                 ocrMessage = null,
                 lastScanConfidence = null,
+                ambiguousCells = emptySet(),
+                hasScanDebug = false,
                 canUndo = undoStack.isNotEmpty()
             )
         }
+        _scanDebugData.value = null
+        _showScanReview.value = false
         refreshTileBag()
     }
 
@@ -692,61 +724,118 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun openScanReview() {
+        if (_scanDebugData.value != null) _showScanReview.value = true
+    }
+
+    fun dismissScanReview() {
+        _showScanReview.value = false
+    }
+
+    fun updateRackSlotLetter(slotIndex: Int, letter: Char?) {
+        val dbg = _scanDebugData.value ?: return
+        val updatedTiles = dbg.rackTiles.map { tile ->
+            if (tile.slotIndex == slotIndex) {
+                tile.copy(
+                    letter = letter?.uppercaseChar(),
+                    isBlank = letter == '?',
+                    confidence = 100,
+                    isAmbiguous = false
+                )
+            } else tile
+        }
+        _scanDebugData.value = dbg.copy(rackTiles = updatedTiles)
+        val newRack = updatedTiles.mapNotNull { it.letter }.joinToString("")
+        updateBoardRack(newRack)
+    }
+
+    fun rescanWithManualQuad(manualQuad: NormalizedQuad) {
+        val source = _scanDebugData.value?.sourceBitmap ?: return
+        viewModelScope.launch {
+            _boardState.update {
+                it.copy(
+                    isScanningOcr = true,
+                    ocrMessage = "Re-scanning with adjusted 4-corner crop…"
+                )
+            }
+            val result = OcrBoardScanner.rescanWithManualQuad(source, manualQuad)
+            result.onSuccess { scan -> applyScanResult(scan, isRescan = true) }
+                .onFailure { err ->
+                    _boardState.update {
+                        it.copy(
+                            isScanningOcr = false,
+                            ocrMessage = "Re-scan error: ${err.localizedMessage ?: "Unknown error"}"
+                        )
+                    }
+                }
+        }
+    }
+
     fun importBoardScreenshot(uri: Uri) {
         viewModelScope.launch {
             _boardState.update {
                 it.copy(
                     isScanningOcr = true,
-                    ocrMessage = "Scanning board & rack with on-device ML Kit…",
+                    ocrMessage = "Detecting 15×15 grid & slicing tiles…",
                     lastScanConfidence = null
                 )
             }
             val result = OcrBoardScanner.scanBoardScreenshot(getApplication(), uri)
-            result.onSuccess { scan ->
-                val modeChanged = scan.detectedMode != null && scan.detectedMode != _gameMode.value &&
-                    (scan.detectedMode == GameMode.WWF || _gameMode.value == GameMode.WWF)
-                if (modeChanged && scan.detectedMode != null) {
-                    _gameMode.value = scan.detectedMode
+            result.onSuccess { scan -> applyScanResult(scan, isRescan = false) }
+                .onFailure { err ->
+                    _boardState.update {
+                        it.copy(
+                            isScanningOcr = false,
+                            lastScanConfidence = null,
+                            ocrMessage = "Scan error: ${err.localizedMessage ?: "Unknown error"}"
+                        )
+                    }
                 }
-                if (scan.tilesDetected > 0 || scan.detectedRack.isNotEmpty()) {
-                    pushUndo("Screenshot import")
-                }
-                _boardState.update { state ->
-                    val nextBonus = if (modeChanged && scan.detectedMode != null) {
-                        BoardLayout.cloneBonusGrid(BoardLayout.getStandardBoard(scan.detectedMode))
-                    } else state.bonusGrid
-                    state.copy(
-                        tiles = if (scan.tilesDetected > 0) scan.board else state.tiles,
-                        bonusGrid = nextBonus,
-                        version = state.version + 1,
-                        rack = if (scan.detectedRack.isNotEmpty()) scan.detectedRack else state.rack,
-                        isScanningOcr = false,
-                        ocrMessage = scan.statusMessage,
-                        lastScanConfidence = scan.confidencePercent,
-                        selectedMove = null,
-                        canUndo = undoStack.isNotEmpty()
-                    )
-                }
-                refreshTileBag()
-                if (_boardState.value.rack.isNotBlank()) {
-                    solveBoard(debounced = false)
-                }
-                emitMessage(
-                    if (scan.tilesDetected > 0 || scan.detectedRack.isNotEmpty()) {
-                        "Scanned ${scan.tilesDetected} tiles" +
-                            if (scan.detectedRack.isNotEmpty()) " & rack ${scan.detectedRack}" else ""
-                    } else "No tiles recognized — try a clearer screenshot"
-                )
-            }.onFailure { err ->
-                _boardState.update {
-                    it.copy(
-                        isScanningOcr = false,
-                        lastScanConfidence = null,
-                        ocrMessage = "Scan error: ${err.localizedMessage ?: "Unknown error"}"
-                    )
-                }
-            }
         }
+    }
+
+    private fun applyScanResult(scan: OcrScanResult, isRescan: Boolean) {
+        val modeChanged = scan.detectedMode != null && scan.detectedMode != _gameMode.value &&
+            (scan.detectedMode == GameMode.WWF || _gameMode.value == GameMode.WWF)
+        if (modeChanged && scan.detectedMode != null) {
+            _gameMode.value = scan.detectedMode
+        }
+        if (!isRescan && (scan.tilesDetected > 0 || scan.detectedRack.isNotEmpty())) {
+            pushUndo("Screenshot import")
+        }
+        _scanDebugData.value = scan.debugData
+        _boardState.update { state ->
+            val nextBonus = if (modeChanged && scan.detectedMode != null) {
+                BoardLayout.cloneBonusGrid(BoardLayout.getStandardBoard(scan.detectedMode))
+            } else state.bonusGrid
+            state.copy(
+                tiles = scan.board,
+                bonusGrid = nextBonus,
+                version = state.version + 1,
+                rack = if (scan.detectedRack.isNotEmpty()) scan.detectedRack else state.rack,
+                isScanningOcr = false,
+                ocrMessage = scan.statusMessage,
+                lastScanConfidence = scan.confidencePercent,
+                ambiguousCells = scan.ambiguousCells,
+                hasScanDebug = scan.debugData != null,
+                selectedMove = null,
+                canUndo = undoStack.isNotEmpty()
+            )
+        }
+        refreshTileBag()
+        if (_boardState.value.rack.isNotBlank()) {
+            solveBoard(debounced = false)
+        }
+        // Automatically open Scan Verification when confidence is low or ambiguous cells need review
+        if (!isRescan && scan.debugData != null && (scan.confidencePercent < 75 || scan.ambiguousCells.isNotEmpty())) {
+            _showScanReview.value = true
+        }
+        emitMessage(
+            if (scan.tilesDetected > 0 || scan.detectedRack.isNotEmpty()) {
+                "Scanned ${scan.tilesDetected} tiles" +
+                    if (scan.detectedRack.isNotEmpty()) " & rack ${scan.detectedRack}" else ""
+            } else "Could not locate tiles — adjust the 4-corner crop"
+        )
     }
 
     fun scanRackScreenshot(uri: Uri, targetBoard: Boolean) {

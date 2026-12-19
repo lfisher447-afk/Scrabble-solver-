@@ -219,4 +219,73 @@ class SolverEngineUnitTest {
         assertTrue(acumen.meanings.first().definitions.first().synonyms.isNotEmpty())
         assertTrue(acumen.meanings.first().definitions.first().antonyms.isNotEmpty())
     }
+
+    @Test
+    fun boardScanGeometry_classifiesTilesBonusAndFloatingBadges() {
+        // Warm cream played tile
+        assertEquals(
+            com.example.domain.solver.PixelClass.TILE_FACE,
+            com.example.domain.solver.BoardScanGeometry.classifyPixel(238, 224, 192)
+        )
+        // Bright blue floating score badge pill (like Scrabble GO "10")
+        assertEquals(
+            com.example.domain.solver.PixelClass.FLOATING_BADGE,
+            com.example.domain.solver.BoardScanGeometry.classifyPixel(30, 140, 235)
+        )
+        // Red TW bonus square
+        assertEquals(
+            com.example.domain.solver.PixelClass.BONUS_SQUARE,
+            com.example.domain.solver.BoardScanGeometry.classifyPixel(208, 66, 62)
+        )
+        // Dark letter ink
+        assertEquals(
+            com.example.domain.solver.PixelClass.GLYPH_INK,
+            com.example.domain.solver.BoardScanGeometry.classifyPixel(28, 24, 22)
+        )
+    }
+
+    @Test
+    fun boardScanGeometry_scores15x15GridPeriodicityHigherThanNoise() {
+        val len = 300
+        val start = 30
+        val end = 255 // span = 225 (15 px per cell)
+        val gridProfile = FloatArray(len) { 4f }
+        for (k in 0..15) {
+            val pos = start + k * 15
+            gridProfile[pos] = 90f
+        }
+        val flatProfile = FloatArray(len) { 20f }
+
+        val gridScore = com.example.domain.solver.BoardScanGeometry.scoreGridPeriodicity(gridProfile, start, end)
+        val flatScore = com.example.domain.solver.BoardScanGeometry.scoreGridPeriodicity(flatProfile, start, end)
+        assertTrue("Expected periodic grid score ($gridScore) > flat score ($flatScore)", gridScore > flatScore * 2.5f)
+    }
+
+    @Test
+    fun boardScanGeometry_segmentsSevenRackTilesIncludingMergedSpans() {
+        // Test case 1: 7 cleanly separated tiles (e.g. N A H Y O I E)
+        val sepProfile = FloatArray(700) { 0f }
+        for (i in 0 until 7) {
+            val s = 35 + i * 92
+            for (x in s until (s + 80)) sepProfile[x] = 0.9f
+        }
+        val sepSpans = com.example.domain.solver.BoardScanGeometry.segmentRackSpans(sepProfile, 10, 690)
+        assertEquals(7, sepSpans.size)
+
+        // Test case 2: 7 touching tiles merged into one wide blob — must split into 7 slots, NOT 1!
+        val mergedProfile = FloatArray(700) { 0f }
+        for (x in 40 until 656) mergedProfile[x] = 0.85f
+        val mergedSpans = com.example.domain.solver.BoardScanGeometry.segmentRackSpans(mergedProfile, 10, 690)
+        assertEquals(7, mergedSpans.size)
+    }
+
+    @Test
+    fun boardScanGeometry_innerCropsExcludeBottomRightSubscript() {
+        val cellCrop = com.example.domain.solver.BoardScanGeometry.computeCellInnerCrop(60)
+        assertTrue("Right crop (${cellCrop[2]}) must exclude right subscript zone", cellCrop[2] <= 50)
+        assertTrue("Bottom crop (${cellCrop[3]}) must exclude bottom edge", cellCrop[3] <= 51)
+        val rackCrop = com.example.domain.solver.BoardScanGeometry.computeRackGlyphCrop(100, 120)
+        assertTrue("Rack right crop (${rackCrop[2]}) must exclude point subscript", rackCrop[2] <= 80)
+        assertTrue("Rack bottom crop (${rackCrop[3]}) must exclude bottom bevel/subscript", rackCrop[3] <= 98)
+    }
 }

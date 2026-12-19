@@ -68,6 +68,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -98,6 +99,7 @@ import com.example.ui.components.ScrabbleBoardGrid
 import com.example.ui.components.TactileLetterTile
 import com.example.ui.components.bonusSquareColor
 import com.example.ui.sheets.MoveDetailSheet
+import com.example.ui.sheets.ScanReviewSheet
 import com.example.ui.sheets.SettingsSheet
 import com.example.ui.sheets.TileTrackerSheet
 import com.example.ui.sheets.WordToolTab
@@ -117,6 +119,8 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
     val tileBag by viewModel.tileBag.collectAsStateWithLifecycle()
     val inspectedMove by viewModel.inspectedMove.collectAsStateWithLifecycle()
     val savedWords by viewModel.savedWords.collectAsStateWithLifecycle()
+    val scanDebugData by viewModel.scanDebugData.collectAsStateWithLifecycle()
+    val showScanReview by viewModel.showScanReview.collectAsStateWithLifecycle()
 
     var showTileTracker by remember { mutableStateOf(false) }
     var showWordTools by remember { mutableStateOf(false) }
@@ -518,7 +522,7 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                                         Spacer(Modifier.width(8.dp))
                                         Surface(
                                             shape = RoundedCornerShape(6.dp),
-                                            color = if (conf >= 70) ext.validGreenContainer
+                                            color = if (conf >= 75) ext.validGreenContainer
                                             else MaterialTheme.colorScheme.primaryContainer
                                         ) {
                                             Text(
@@ -526,9 +530,29 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                                                 fontFamily = JetBrainsMonoFontFamily,
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 10.sp,
-                                                color = if (conf >= 70) ext.validGreen
+                                                color = if (conf >= 75) ext.validGreen
                                                 else MaterialTheme.colorScheme.primary,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    if (state.hasScanDebug) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Surface(
+                                            onClick = { viewModel.openScanReview() },
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("open_scan_review_button")
+                                        ) {
+                                            Text(
+                                                text = "Review / Crop",
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
                                             )
                                         }
                                     }
@@ -547,6 +571,7 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                     previewTiles = previewMap,
                     mode = gameMode,
                     showCoordinates = showCoordinates,
+                    ambiguousCells = state.ambiguousCells,
                     onCellClick = { r, c -> viewModel.selectBoardCell(r, c) }
                 )
             }
@@ -1000,6 +1025,22 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
             initialTab = wordToolsInitialTab,
             onDismiss = { showWordTools = false }
         )
+    }
+
+    if (showScanReview) {
+        scanDebugData?.let { dbg ->
+            ScanReviewSheet(
+                debugData = dbg,
+                isRescanning = state.isScanningOcr,
+                onRescanWithQuad = { quad -> viewModel.rescanWithManualQuad(quad) },
+                onEditBoardCell = { r, c ->
+                    viewModel.dismissScanReview()
+                    viewModel.selectBoardCell(r, c)
+                },
+                onEditRackSlot = { slot, letter -> viewModel.updateRackSlotLetter(slot, letter) },
+                onDismiss = { viewModel.dismissScanReview() }
+            )
+        }
     }
 
     if (showSettings) {

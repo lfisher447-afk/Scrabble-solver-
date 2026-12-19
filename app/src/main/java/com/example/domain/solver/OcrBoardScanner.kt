@@ -3,11 +3,15 @@ package com.example.domain.solver
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.Rect
 import android.net.Uri
 import com.example.data.BoardCell
 import com.example.data.BoardLayout
+import com.example.data.GameMode
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -22,192 +26,1086 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+data class RackTileDebug(
+    val slotIndex: Int,
+    val cropBitmap: Bitmap,
+    val letter: Char?,
+    val isBlank: Boolean,
+    val confidence: Int,
+    val isAmbiguous: Boolean
+)
+
+data class BoardCellDebug(
+    val row: Int,
+    val col: Int,
+    val cropBitmap: Bitmap,
+    val letter: Char?,
+    val isBlank: Boolean,
+    val occupancyConfidence: Int,
+    val isAmbiguous: Boolean
+) {
+    val coordinateLabel: String get() = "${'A' + row}${col + 1}"
+}
+
+data class ScanDebugData(
+    val sourceBitmap: Bitmap,
+    val boardQuad: NormalizedQuad,
+    val rackBounds: Rect?,
+    val rackTiles: List<RackTileDebug>,
+    val boardCells: List<BoardCellDebug>,
+    val alignmentConfidence: Int,
+    val rackConfidence: Int,
+    val overallConfidence: Int
+)
+
 data class OcrScanResult(
     val board: Array<Array<BoardCell>>,
     val detectedRack: String,
     val blankTilesFound: Int,
     val tilesDetected: Int,
     val statusMessage: String,
-    val detectedMode: com.example.data.GameMode? = null,
-    val confidencePercent: Int = 0
+    val detectedMode: GameMode? = null,
+    val confidencePercent: Int = 0,
+    val ambiguousCells: Set<Pair<Int, Int>> = emptySet(),
+    val debugData: ScanDebugData? = null
 )
 
 data class RackScanResult(
     val rack: String,
     val letterCount: Int,
     val blankCount: Int,
-    val confidenceNote: String
+    val confidenceNote: String,
+    val rackTiles: List<RackTileDebug> = emptyList(),
+    val rackConfidence: Int = 0
 )
 
-private data class RackGlyph(
-    val letter: Char,
-    val box: Rect,
-    val isFromSmallDigit: Boolean = false
+private data class OccupiedCellWork(
+    val row: Int,
+    val col: Int,
+    val rawCellCrop: Bitmap,
+    val glyphCrop: Bitmap,
+    val binarizedGlyph: Bitmap,
+    val inkRatio: Float,
+    val occupancyConfidence: Int,
+    val isLikelyBlank: Boolean
+)
+
+private data class RackSliceWork(
+    val slotIndex: Int,
+    val colorThumb: Bitmap,
+    val glyphCrop: Bitmap,
+    val binarizedGlyph: Bitmap,
+    val inkRatio: Float,
+    val isLikelyBlank: Boolean
+)
+
+private data class GlyphOcrHit(
+    val letter: Char?,
+    val confidence: Int,
+    val isAmbiguous: Boolean
 )
 
 /**
- * On-device ML Kit Text Recognition + Bitmap color sampling scanner for
- * Scrabble / Scrabble GO / Words With Friends board and 7-tile rack screenshots.
+ * Precision screenshot scanner for Scrabble / Scrabble GO / Words With Friends.
+ *
+ * Key architecture fixes:
+ * 1. Detects actual 15x15 grid bounds using dual-axis 16-line periodicity + board color signature,
+ *    ignoring top ads, score headers, chest banners, power-up rows, and bottom rack/submit bars.
+ * 2. Warps the detected quad (or user-adjusted 4-corner quad) via Matrix.setPolyToPoly onto a clean
+ *    900x900 square so every cell maps to exact (row, col) coordinates with zero drift.
+ * 3. Separates cream/tan played tiles from empty/bonus squares & floating blue score pills before OCR.
+ * 4. Crops each tile to its upper-center glyph zone (stripping bottom-right point subscripts) and
+ *    runs contact-sheet ML Kit OCR + per-cell retry passes, returning exact slot->letter mapping.
+ * 5. Slices the bottom rack into up to 7 individual tile bitmaps and OCRs each tile cleanly.
  */
 object OcrBoardScanner {
     private const val SIZE = BoardLayout.SIZE
-    private const val MAX_RACK_TILES = 7
+    private const val WARP_SIZE = 900
+    private const val CELL_PX = WARP_SIZE / SIZE // 60px per cell
+    private const val MAX_RACK_TILES = BoardScanGeometry.MAX_RACK_TILES
 
-    private val ignoredUiWords = setOf(
-        "TW", "DW", "TL", "DL", "TRIPLE", "DOUBLE",
-        "PLAY", "PASS", "SWAP", "SHUFFLE", "RECALL",
-        "MORE", "MENU", "CHAT", "HINT", "SCORE", "YOUR",
-        "TURN", "TILE", "TILES", "LEFT", "WORD", "WORDS",
-        "GAME", "OVER", "HELP", "SHOP", "SKIP", "SUBMIT",
-        "RESIGN", "BOOST", "CHEST", "REWARD", "VS", "GO"
-    )
+    private const val SHEET_COLS = 5
+    private const val SLOT_SIZE = 152
+    private const val SLOT_GAP = 48
+    private const val GLYPH_DRAW_SIZE = 88
 
-    suspend fun scanBoardScreenshot(context: Context, uri: Uri): Result<OcrScanResult> =
+    suspend fun scanBoardScreenshot(
+        context: Context,
+        uri: Uri,
+        manualQuad: NormalizedQuad? = null
+    ): Result<OcrScanResult> = withContext(Dispatchers.IO) {
+        try {
+            val bitmap = decodeScaledBitmap(context, uri, maxDimension = 1280)
+                ?: return@withContext Result.failure(IllegalArgumentException("Could not decode image"))
+            runFullBoardScan(bitmap, manualQuad)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun rescanWithManualQuad(
+        sourceBitmap: Bitmap,
+        manualQuad: NormalizedQuad
+    ): Result<OcrScanResult> = withContext(Dispatchers.IO) {
+        try {
+            runFullBoardScan(sourceBitmap, manualQuad)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun runFullBoardScan(
+        bitmap: Bitmap,
+        manualQuad: NormalizedQuad?
+    ): Result<OcrScanResult> {
+        val detectedCandidate = if (manualQuad == null) detectBoardCandidate(bitmap) else null
+        val quad = manualQuad ?: NormalizedQuad.fromRect(
+            left = detectedCandidate!!.left,
+            top = detectedCandidate.top,
+            right = detectedCandidate.right,
+            bottom = detectedCandidate.bottom,
+            width = bitmap.width,
+            height = bitmap.height
+        )
+        val alignmentConf = if (manualQuad != null) 96 else detectedCandidate!!.confidence
+
+        val warpedBoard = warpQuadToSquare(bitmap, quad, WARP_SIZE)
+        val detectedMode = detectGameModeFromWarpedBoard(warpedBoard)
+
+        // Step 1: Classify occupancy across all 225 cells with inner padding & badge masking
+        val grid = BoardLayout.emptyTileGrid()
+        val occupied = mutableListOf<OccupiedCellWork>()
+        for (r in 0 until SIZE) {
+            for (c in 0 until SIZE) {
+                val cellX = c * CELL_PX
+                val cellY = r * CELL_PX
+                val occ = analyzeCellOccupancy(warpedBoard, cellX, cellY, CELL_PX)
+                if (occ.isOccupied) {
+                    val rawCellCrop = Bitmap.createBitmap(warpedBoard, cellX, cellY, CELL_PX, CELL_PX)
+                    val inner = BoardScanGeometry.computeCellInnerCrop(CELL_PX)
+                    val glyphCrop = Bitmap.createBitmap(
+                        rawCellCrop,
+                        inner[0],
+                        inner[1],
+                        (inner[2] - inner[0]).coerceAtLeast(8),
+                        (inner[3] - inner[1]).coerceAtLeast(8)
+                    )
+                    val binarized = binarizeGlyph(glyphCrop, strictThreshold = false)
+                    val inkRatio = measureInkRatio(binarized)
+                    val isLikelyBlank = inkRatio < 0.030f && occ.confidence >= 60
+                    occupied.add(
+                        OccupiedCellWork(
+                            row = r,
+                            col = c,
+                            rawCellCrop = rawCellCrop,
+                            glyphCrop = glyphCrop,
+                            binarizedGlyph = binarized,
+                            inkRatio = inkRatio,
+                            occupancyConfidence = occ.confidence,
+                            isLikelyBlank = isLikelyBlank
+                        )
+                    )
+                }
+            }
+        }
+
+        // Step 2: OCR all non-blank occupied board tiles via spaced contact sheet + retry pass
+        val nonBlankCells = occupied.filterNot { it.isLikelyBlank }
+        val boardOcrHits = recognizeGlyphBatch(
+            rawGlyphs = nonBlankCells.map { it.glyphCrop },
+            binarizedGlyphs = nonBlankCells.map { it.binarizedGlyph }
+        )
+
+        val cellDebugList = mutableListOf<BoardCellDebug>()
+        val ambiguousCells = mutableSetOf<Pair<Int, Int>>()
+        var detectedCount = 0
+        var recognizedConfidenceSum = 0
+
+        // Add blank tiles first
+        occupied.filter { it.isLikelyBlank }.forEach { work ->
+            grid[work.row][work.col] = BoardCell(letter = '?', isBlank = true)
+            detectedCount++
+            recognizedConfidenceSum += 70
+            cellDebugList.add(
+                BoardCellDebug(
+                    row = work.row,
+                    col = work.col,
+                    cropBitmap = work.rawCellCrop,
+                    letter = '?',
+                    isBlank = true,
+                    occupancyConfidence = work.occupancyConfidence,
+                    isAmbiguous = true
+                )
+            )
+            ambiguousCells.add(work.row to work.col)
+        }
+
+        nonBlankCells.forEachIndexed { idx, work ->
+            val hit = boardOcrHits[idx]
+            val finalLetter = hit.letter
+            val cellConf = ((work.occupancyConfidence * 0.45f) + (hit.confidence * 0.55f)).roundToInt()
+            val isAmb = hit.isAmbiguous || finalLetter == null || cellConf < 68
+
+            if (finalLetter != null) {
+                grid[work.row][work.col] = BoardCell(letter = finalLetter, isBlank = false)
+                detectedCount++
+                recognizedConfidenceSum += cellConf
+            } else {
+                // Keep tile flagged on board for user review without fabricating a bogus letter
+                ambiguousCells.add(work.row to work.col)
+            }
+            if (isAmb) {
+                ambiguousCells.add(work.row to work.col)
+            }
+
+            cellDebugList.add(
+                BoardCellDebug(
+                    row = work.row,
+                    col = work.col,
+                    cropBitmap = work.rawCellCrop,
+                    letter = finalLetter,
+                    isBlank = false,
+                    occupancyConfidence = cellConf,
+                    isAmbiguous = isAmb
+                )
+            )
+        }
+
+        // Recycle temporary warped & glyph bitmaps (keep rawCellCrop for debug thumbnails)
+        nonBlankCells.forEach {
+            it.glyphCrop.recycle()
+            it.binarizedGlyph.recycle()
+        }
+        occupied.filter { it.isLikelyBlank }.forEach {
+            it.glyphCrop.recycle()
+            it.binarizedGlyph.recycle()
+        }
+        warpedBoard.recycle()
+
+        // Step 3: Dedicated 7-tile rack slicing strictly BELOW the detected board bottom
+        val boardBottomPx = (max(quad.bottomLeft.y, quad.bottomRight.y) * bitmap.height).roundToInt()
+        val rackSearchTop = (boardBottomPx + 4).coerceIn(0, (bitmap.height * 0.90f).toInt())
+        val rackSearchBottom = (bitmap.height * 0.97f).roundToInt().coerceAtLeast(rackSearchTop + 16)
+        val (rackResult, rackBounds) = extractRackByIndividualSlicing(
+            bitmap = bitmap,
+            searchTop = rackSearchTop,
+            searchBottom = rackSearchBottom
+        )
+
+        val avgBoardTileConf = if (detectedCount > 0) {
+            recognizedConfidenceSum / detectedCount
+        } else {
+            if (alignmentConf >= 70) 75 else 35
+        }
+
+        val overallConf = computeOverallConfidence(
+            alignmentConf = alignmentConf,
+            avgBoardTileConf = avgBoardTileConf,
+            boardTilesDetected = detectedCount,
+            ambiguousCount = ambiguousCells.size,
+            rackConf = rackResult.rackConfidence,
+            rackLength = rackResult.rack.length
+        )
+
+        val modeHint = when (detectedMode) {
+            GameMode.WWF -> "WWF board"
+            GameMode.SCRABBLE_US -> "Scrabble GO board"
+            else -> "Board scanned"
+        }
+
+        val msg = buildString {
+            append(modeHint)
+            append(" · $detectedCount tile${if (detectedCount == 1) "" else "s"}")
+            if (rackResult.rack.isNotEmpty()) {
+                append(" · Rack \"${rackResult.rack}\"")
+            }
+            if (ambiguousCells.isNotEmpty()) {
+                append(" · ${ambiguousCells.size} to verify")
+            } else if (overallConf < 75) {
+                append(" · Review crop & alignment")
+            }
+        }
+
+        val debugData = ScanDebugData(
+            sourceBitmap = bitmap,
+            boardQuad = quad,
+            rackBounds = rackBounds,
+            rackTiles = rackResult.rackTiles,
+            boardCells = cellDebugList.sortedWith(compareBy({ it.row }, { it.col })),
+            alignmentConfidence = alignmentConf,
+            rackConfidence = rackResult.rackConfidence,
+            overallConfidence = overallConf
+        )
+
+        return Result.success(
+            OcrScanResult(
+                board = grid,
+                detectedRack = rackResult.rack,
+                blankTilesFound = rackResult.blankCount,
+                tilesDetected = detectedCount,
+                statusMessage = msg,
+                detectedMode = detectedMode,
+                confidencePercent = overallConf,
+                ambiguousCells = ambiguousCells,
+                debugData = debugData
+            )
+        )
+    }
+
+    /**
+     * Dedicated 7-tile rack screenshot detector. Works on both full portrait screenshots and
+     * cropped rack strips using individual tile slicing + subscript-free OCR.
+     */
+    suspend fun scanRackScreenshot(context: Context, uri: Uri): Result<RackScanResult> =
         withContext(Dispatchers.IO) {
             try {
-                val bitmap = decodeScaledBitmap(context, uri, maxDimension = 1440)
+                val bitmap = decodeScaledBitmap(context, uri, maxDimension = 1280)
                     ?: return@withContext Result.failure(IllegalArgumentException("Could not decode image"))
-
-                val boardBounds = detectBoardBounds(bitmap)
-                val detectedMode = detectGameModeFromBoard(bitmap, boardBounds)
-                val visionText = runMlKitOcr(bitmap)
-
-                val grid = BoardLayout.emptyTileGrid()
-                val cellWidth = boardBounds.width().toFloat() / SIZE
-                val cellHeight = boardBounds.height().toFloat() / SIZE
-                var detectedCount = 0
-
-                for (block in visionText.textBlocks) {
-                    for (line in block.lines) {
-                        for (element in line.elements) {
-                            val box = element.boundingBox ?: continue
-                            val rawUpper = element.text.trim().uppercase()
-                            if (rawUpper in ignoredUiWords) continue
-
-                            val cx = box.centerX()
-                            val cy = box.centerY()
-                            if (cy !in boardBounds.top..boardBounds.bottom ||
-                                cx !in boardBounds.left..boardBounds.right
-                            ) continue
-
-                            val letter = parseSingleTileLetter(rawUpper) ?: continue
-                            // Ignore tiny corner point-value digits relative to cell height
-                            if (box.height() < cellHeight * 0.28f) continue
-
-                            val col = ((cx - boardBounds.left) / cellWidth).toInt().coerceIn(0, SIZE - 1)
-                            val row = ((cy - boardBounds.top) / cellHeight).toInt().coerceIn(0, SIZE - 1)
-
-                            if (isLikelyPlacedTile(bitmap, cx, cy, (cellWidth * 0.35f).toInt())) {
-                                if (grid[row][col].isEmpty) {
-                                    grid[row][col] = BoardCell(letter = letter, isBlank = false)
-                                    detectedCount++
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Use dedicated 7-tile rack band detector below the board
-                val rackRegionTop = (boardBounds.bottom).coerceIn(0, (bitmap.height * 0.88f).toInt())
-                val rackRegionBottom = (bitmap.height * 0.96f).toInt()
-                val rackResult = extractSevenTileRack(
-                    bitmap = bitmap,
-                    visionText = visionText,
-                    searchTop = rackRegionTop,
-                    searchBottom = rackRegionBottom
-                )
-
-                val modeHint = when (detectedMode) {
-                    com.example.data.GameMode.WWF -> "WWF board detected"
-                    com.example.data.GameMode.SCRABBLE_US -> "Scrabble GO board detected"
-                    else -> "Board scanned"
-                }
-
-                val confidence = buildConfidencePercent(detectedCount, rackResult.rack.length)
-
-                val msg = buildString {
-                    append(modeHint)
-                    if (detectedCount > 0) {
-                        append(" · $detectedCount tiles")
-                    } else {
-                        append(" · 0 board tiles")
-                    }
-                    if (rackResult.rack.isNotEmpty()) {
-                        append(" · Rack \"${rackResult.rack}\"")
-                        if (rackResult.blankCount > 0) {
-                            append(" (${rackResult.blankCount} blank)")
-                        }
-                    }
-                    append(" · Tap any square to tweak.")
-                }
-
-                Result.success(
-                    OcrScanResult(
-                        board = grid,
-                        detectedRack = rackResult.rack,
-                        blankTilesFound = rackResult.blankCount,
-                        tilesDetected = detectedCount,
-                        statusMessage = msg,
-                        detectedMode = detectedMode,
-                        confidencePercent = confidence
-                    )
-                )
+                val aspect = bitmap.height.toFloat() / max(1, bitmap.width)
+                val isCroppedStrip = aspect < 0.65f
+                val top = if (isCroppedStrip) 0 else (bitmap.height * 0.62f).toInt()
+                val bottom = if (isCroppedStrip) bitmap.height else (bitmap.height * 0.97f).toInt()
+                val (result, _) = extractRackByIndividualSlicing(bitmap, top, bottom)
+                Result.success(result)
             } catch (e: Exception) {
                 Result.failure(e)
             }
         }
 
-    private fun buildConfidencePercent(boardTiles: Int, rackTiles: Int): Int {
-        val boardScore = (boardTiles.coerceAtMost(25) * 2)
-        val rackScore = when {
-            rackTiles == 7 -> 48
-            rackTiles >= 5 -> 36
-            rackTiles >= 3 -> 24
-            rackTiles >= 1 -> 12
-            else -> 0
+    // --- Board Grid Detection (Dual-Axis 16-Line Periodicity + Color Signature) ---
+
+    private fun detectBoardCandidate(bitmap: Bitmap): GridDetectionCandidate {
+        val origW = bitmap.width
+        val origH = bitmap.height
+        val aspect = origH.toFloat() / max(1, origW)
+
+        // If already tightly cropped near-square, lock onto full square with border refinement
+        if (aspect in 0.85f..1.18f) {
+            val side = min(origW, origH)
+            val l = (origW - side) / 2
+            val t = (origH - side) / 2
+            return GridDetectionCandidate(l, t, l + side, t + side, confidence = 86)
         }
-        return (boardScore + rackScore).coerceIn(10, 98)
+
+        // Work on a compact downscaled copy for fast multi-scale periodicity search
+        val workW = 300
+        val scale = workW.toFloat() / origW
+        val workH = (origH * scale).roundToInt().coerceAtLeast(100)
+        val small = Bitmap.createScaledBitmap(bitmap, workW, workH, true)
+
+        val pixels = IntArray(workW * workH)
+        small.getPixels(pixels, 0, workW, 0, 0, workW, workH)
+        small.recycle()
+
+        val lumaMap = FloatArray(workW * workH)
+        val boardLikeMap = BooleanArray(workW * workH)
+        val adWhiteOrBlackRow = FloatArray(workH)
+
+        for (y in 0 until workH) {
+            var extremeCnt = 0
+            val rowOff = y * workW
+            for (x in 0 until workW) {
+                val p = pixels[rowOff + x]
+                val r = Color.red(p)
+                val g = Color.green(p)
+                val b = Color.blue(p)
+                val l = BoardScanGeometry.rgbLuma(r, g, b)
+                lumaMap[rowOff + x] = l
+                val cls = BoardScanGeometry.classifyPixel(r, g, b)
+                boardLikeMap[rowOff + x] = (cls != PixelClass.FLOATING_BADGE)
+                if (l > 246f || l < 16f) extremeCnt++
+            }
+            adWhiteOrBlackRow[y] = extremeCnt.toFloat() / workW
+        }
+
+        // Compute horizontal & vertical edge maps
+        val rowEdgeMap = FloatArray(workW * workH)
+        val colEdgeMap = FloatArray(workW * workH)
+        for (y in 1 until workH - 1) {
+            val rowOff = y * workW
+            for (x in 1 until workW - 1) {
+                rowEdgeMap[rowOff + x] = abs(lumaMap[rowOff + workW + x] - lumaMap[rowOff - workW + x])
+                colEdgeMap[rowOff + x] = abs(lumaMap[rowOff + x + 1] - lumaMap[rowOff + x - 1])
+            }
+        }
+
+        // Search candidate squares representing a 15x15 portrait board (86%..100% width)
+        val minTop = (workH * 0.05f).roundToInt()
+        val maxBottom = (workH * 0.86f).roundToInt()
+        val widthFractions = floatArrayOf(0.90f, 0.94f, 0.97f, 0.99f)
+
+        var bestScore = -1f
+        var bestL = (workW * 0.02f).roundToInt()
+        var bestT = (workH * 0.22f).roundToInt()
+        var bestSize = (workW * 0.96f).roundToInt()
+
+        val rowProfile = FloatArray(workH)
+        val colProfile = FloatArray(workW)
+
+        for (wf in widthFractions) {
+            val size = (workW * wf).roundToInt()
+            val left = ((workW - size) / 2).coerceIn(0, workW - size)
+            val right = (left + size - 1).coerceAtMost(workW - 1)
+
+            // Precompute vertical edge profile across this horizontal span? Do per candidate fast step.
+            var top = minTop
+            val yStep = max(3, workH / 140)
+            while (top + size <= maxBottom) {
+                val bottom = top + size - 1
+
+                // Quick reject if top/bottom edge band is mostly solid ad white or black
+                var extremeBand = 0f
+                var samples = 0
+                for (yy in top..bottom step max(4, size / 18)) {
+                    extremeBand += adWhiteOrBlackRow[yy]
+                    samples++
+                }
+                val avgExtreme = if (samples > 0) extremeBand / samples else 1f
+                if (avgExtreme > 0.68f) {
+                    top += yStep
+                    continue
+                }
+
+                // Compute 1D row edge projection inside [left..right]
+                for (y in top..bottom) {
+                    var s = 0f
+                    val rowOff = y * workW
+                    var x = left
+                    while (x <= right) {
+                        s += rowEdgeMap[rowOff + x]
+                        x += 3
+                    }
+                    rowProfile[y] = s
+                }
+                // Compute 1D col edge projection inside [top..bottom]
+                for (x in left..right) {
+                    var s = 0f
+                    var y = top
+                    while (y <= bottom) {
+                        s += colEdgeMap[y * workW + x]
+                        y += 3
+                    }
+                    colProfile[x] = s
+                }
+
+                val hPeriod = BoardScanGeometry.scoreGridPeriodicity(rowProfile, top, bottom)
+                val vPeriod = BoardScanGeometry.scoreGridPeriodicity(colProfile, left, right)
+
+                // Both axes must show strong 15x15 periodicity — strongly rejects ads, banners & racks!
+                val dualPeriodicity = min(hPeriod, vPeriod) * 1.4f + (hPeriod + vPeriod) * 0.5f
+
+                // Reward centered-board regions and penalize extreme white/black ad bands
+                val centerBias = 1f - abs(((top + bottom) * 0.5f / workH) - 0.45f) * 0.35f
+                val nonAdPenalty = (1f - (avgExtreme * 0.85f)).coerceIn(0.2f, 1f)
+                val score = dualPeriodicity * centerBias * nonAdPenalty
+
+                if (score > bestScore) {
+                    bestScore = score
+                    bestL = left
+                    bestT = top
+                    bestSize = size
+                }
+                top += yStep
+            }
+        }
+
+        // Fine-tune exact outer borders by locking onto strongest horizontal/vertical grid edges near best box
+        val refined = refineOuterBorders(
+            rowEdgeMap = rowEdgeMap,
+            colEdgeMap = colEdgeMap,
+            w = workW,
+            h = workH,
+            initL = bestL,
+            initT = bestT,
+            initR = min(workW - 1, bestL + bestSize - 1),
+            initB = min(workH - 1, bestT + bestSize - 1)
+        )
+
+        val invScale = 1f / scale
+        val origL = (refined[0] * invScale).roundToInt().coerceIn(0, origW - 20)
+        val origT = (refined[1] * invScale).roundToInt().coerceIn(0, origH - 20)
+        val origR = (refined[2] * invScale).roundToInt().coerceIn(origL + 20, origW)
+        val origB = (refined[3] * invScale).roundToInt().coerceIn(origT + 20, origH)
+
+        // Convert dual periodicity score into honest alignment confidence (25..95)
+        val conf = ((bestScore / 2.2f) * 95f).roundToInt().coerceIn(22, 95)
+
+        return GridDetectionCandidate(
+            left = origL,
+            top = origT,
+            right = origR,
+            bottom = origB,
+            confidence = conf
+        )
+    }
+
+    private fun refineOuterBorders(
+        rowEdgeMap: FloatArray,
+        colEdgeMap: FloatArray,
+        w: Int,
+        h: Int,
+        initL: Int,
+        initT: Int,
+        initR: Int,
+        initB: Int
+    ): IntArray {
+        val tol = max(4, (initR - initL) / 32)
+
+        fun bestHorizontalEdge(approxY: Int, l: Int, r: Int): Int {
+            var bestY = approxY
+            var bestE = -1f
+            for (y in (approxY - tol).coerceIn(1, h - 2)..(approxY + tol).coerceIn(1, h - 2)) {
+                var s = 0f
+                val off = y * w
+                for (x in l..r step 2) s += rowEdgeMap[off + x]
+                if (s > bestE) {
+                    bestE = s
+                    bestY = y
+                }
+            }
+            return bestY
+        }
+
+        fun bestVerticalEdge(approxX: Int, t: Int, b: Int): Int {
+            var bestX = approxX
+            var bestE = -1f
+            for (x in (approxX - tol).coerceIn(1, w - 2)..(approxX + tol).coerceIn(1, w - 2)) {
+                var s = 0f
+                for (y in t..b step 2) s += colEdgeMap[y * w + x]
+                if (s > bestE) {
+                    bestE = s
+                    bestX = x
+                }
+            }
+            return bestX
+        }
+
+        val refinedT = bestHorizontalEdge(initT, initL, initR)
+        val refinedB = bestHorizontalEdge(initB, initL, initR)
+        val refinedL = bestVerticalEdge(initL, refinedT, refinedB)
+        val refinedR = bestVerticalEdge(initR, refinedT, refinedB)
+
+        // Keep aspect close to square so a stray banner line can't stretch one axis
+        val finalW = (refinedR - refinedL).coerceAtLeast(30)
+        val finalH = (refinedB - refinedT).coerceAtLeast(30)
+        return if (abs(finalW - finalH) > min(finalW, finalH) * 0.14f) {
+            intArrayOf(initL, initT, initR, initB)
+        } else {
+            intArrayOf(refinedL, refinedT, refinedR, refinedB)
+        }
+    }
+
+    private fun warpQuadToSquare(source: Bitmap, quad: NormalizedQuad, size: Int): Bitmap {
+        val dst = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(dst)
+        val srcPts = quad.asFloatArray(source.width, source.height)
+        val dstPts = floatArrayOf(
+            0f, 0f,
+            size.toFloat(), 0f,
+            size.toFloat(), size.toFloat(),
+            0f, size.toFloat()
+        )
+        val matrix = Matrix()
+        matrix.setPolyToPoly(srcPts, 0, dstPts, 0, 4)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+        canvas.drawBitmap(source, matrix, paint)
+        return dst
+    }
+
+    // --- Tile Occupancy Classification ---
+
+    private data class OccupancyResult(val isOccupied: Boolean, val confidence: Int)
+
+    private fun analyzeCellOccupancy(
+        warpedBoard: Bitmap,
+        cellX: Int,
+        cellY: Int,
+        cellSize: Int
+    ): OccupancyResult {
+        val pad = (cellSize * 0.12f).roundToInt()
+        val xStart = cellX + pad
+        val xEnd = cellX + cellSize - pad
+        val yStart = cellY + pad
+        val yEnd = cellY + cellSize - pad
+        val midX = (xStart + xEnd) / 2
+        val midY = (yStart + yEnd) / 2
+
+        var totalSamples = 0
+        var tileCount = 0
+        var bonusCount = 0
+        var emptyCount = 0
+        var badgeCount = 0
+        val quadTileHits = IntArray(4)
+        val quadTotals = IntArray(4)
+
+        val step = max(2, cellSize / 20)
+        for (y in yStart until yEnd step step) {
+            for (x in xStart until xEnd step step) {
+                val p = warpedBoard.getPixel(x, y)
+                val cls = BoardScanGeometry.classifyPixel(Color.red(p), Color.green(p), Color.blue(p))
+                val q = (if (y >= midY) 2 else 0) + (if (x >= midX) 1 else 0)
+                quadTotals[q]++
+                totalSamples++
+                when (cls) {
+                    PixelClass.TILE_FACE -> {
+                        tileCount++
+                        quadTileHits[q]++
+                    }
+                    PixelClass.GLYPH_INK -> {
+                        // Dark strokes live on top of tile faces, NOT on empty bright tiles
+                    }
+                    PixelClass.BONUS_SQUARE -> bonusCount++
+                    PixelClass.FLOATING_BADGE -> badgeCount++
+                    PixelClass.EMPTY_BOARD -> emptyCount++
+                }
+            }
+        }
+
+        val validSamples = max(1, totalSamples - badgeCount)
+        val tileFrac = tileCount.toFloat() / validSamples
+        val bonusFrac = bonusCount.toFloat() / validSamples
+        val emptyFrac = emptyCount.toFloat() / validSamples
+        val badgeFrac = badgeCount.toFloat() / max(1, totalSamples)
+
+        var quadsWithTile = 0
+        for (q in 0..3) {
+            val qFrac = quadTileHits[q].toFloat() / max(1, quadTotals[q])
+            if (qFrac >= 0.24f) quadsWithTile++
+        }
+
+        val conf = BoardScanGeometry.scoreCellTileConfidence(
+            tileFaceFraction = tileFrac,
+            quadrantsWithTile = quadsWithTile,
+            bonusFraction = bonusFrac,
+            emptyFraction = emptyFrac,
+            badgeFraction = badgeFrac
+        )
+        return OccupancyResult(isOccupied = conf >= 52 && quadsWithTile >= 3, confidence = conf)
+    }
+
+    // --- Subscript-Free Glyph Binarization & Contact-Sheet OCR ---
+
+    private fun binarizeGlyph(glyphCrop: Bitmap, strictThreshold: Boolean): Bitmap {
+        val w = glyphCrop.width
+        val h = glyphCrop.height
+        val pixels = IntArray(w * h)
+        glyphCrop.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        // Estimate tile face brightness using the upper quartile of non-badge pixels
+        val lumas = ArrayList<Float>(w * h)
+        for (p in pixels) {
+            val r = Color.red(p)
+            val g = Color.green(p)
+            val b = Color.blue(p)
+            if (BoardScanGeometry.classifyPixel(r, g, b) == PixelClass.FLOATING_BADGE) continue
+            lumas.add(BoardScanGeometry.rgbLuma(r, g, b))
+        }
+        lumas.sort()
+        val bgLuma = if (lumas.isNotEmpty()) lumas[(lumas.size * 0.78f).toInt().coerceIn(0, lumas.lastIndex)] else 210f
+        val threshold = if (strictThreshold) {
+            (bgLuma * 0.56f).coerceIn(72f, 138f)
+        } else {
+            (bgLuma * 0.66f).coerceIn(85f, 155f)
+        }
+
+        val outPixels = IntArray(w * h)
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            val r = Color.red(p)
+            val g = Color.green(p)
+            val b = Color.blue(p)
+            val cls = BoardScanGeometry.classifyPixel(r, g, b)
+            val luma = BoardScanGeometry.rgbLuma(r, g, b)
+            outPixels[i] = when {
+                cls == PixelClass.FLOATING_BADGE -> Color.WHITE // Mask out blue score pills!
+                luma < threshold -> Color.BLACK
+                else -> Color.WHITE
+            }
+        }
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(outPixels, 0, w, 0, 0, w, h)
+        return out
+    }
+
+    private fun measureInkRatio(binarized: Bitmap): Float {
+        val w = binarized.width
+        val h = binarized.height
+        val padX = (w * 0.08f).roundToInt()
+        val padY = (h * 0.08f).roundToInt()
+        var dark = 0
+        var total = 0
+        for (y in padY until (h - padY).coerceAtLeast(padY + 1)) {
+            for (x in padX until (w - padX).coerceAtLeast(padX + 1)) {
+                if (Color.red(binarized.getPixel(x, y)) < 128) dark++
+                total++
+            }
+        }
+        return if (total > 0) dark.toFloat() / total else 0f
     }
 
     /**
-     * Heuristic game detector: Words With Friends places strong orange/green bonus squares at
-     * (0,3)/(3,0) and (3,3)/(5,5), while Scrabble GO / Classic places red TW on corners (0,0)
-     * and blue/teal TL/DL along the outer rim.
+     * Arranges all cropped binarized glyphs on a crisp spaced white contact sheet and runs ONE
+     * ML Kit pass for speed + deterministic slot->letter mapping. Any missed/ambiguous slot gets
+     * an individual single-tile retry pass with alternative thresholding.
      */
-    private fun detectGameModeFromBoard(bitmap: Bitmap, bounds: Rect): com.example.data.GameMode? {
+    private suspend fun recognizeGlyphBatch(
+        rawGlyphs: List<Bitmap>,
+        binarizedGlyphs: List<Bitmap>
+    ): List<GlyphOcrHit> {
+        if (binarizedGlyphs.isEmpty()) return emptyList()
+
+        val count = binarizedGlyphs.size
+        val cols = min(SHEET_COLS, count)
+        val rows = (count + cols - 1) / cols
+        val sheetW = cols * SLOT_SIZE + (cols + 1) * SLOT_GAP
+        val sheetH = rows * SLOT_SIZE + (rows + 1) * SLOT_GAP
+
+        val sheet = Bitmap.createBitmap(sheetW, sheetH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(sheet)
+        canvas.drawColor(Color.WHITE)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+
+        val slotCenters = ArrayList<Pair<Int, Int>>(count)
+        for (i in 0 until count) {
+            val r = i / cols
+            val c = i % cols
+            val slotLeft = SLOT_GAP + c * (SLOT_SIZE + SLOT_GAP)
+            val slotTop = SLOT_GAP + r * (SLOT_SIZE + SLOT_GAP)
+            val drawLeft = slotLeft + (SLOT_SIZE - GLYPH_DRAW_SIZE) / 2
+            val drawTop = slotTop + (SLOT_SIZE - GLYPH_DRAW_SIZE) / 2
+            val dstRect = Rect(drawLeft, drawTop, drawLeft + GLYPH_DRAW_SIZE, drawTop + GLYPH_DRAW_SIZE)
+            canvas.drawBitmap(binarizedGlyphs[i], null, dstRect, paint)
+            slotCenters.add((slotLeft + SLOT_SIZE / 2) to (slotTop + SLOT_SIZE / 2))
+        }
+
+        val hits = MutableList(count) { GlyphOcrHit(letter = null, confidence = 0, isAmbiguous = true) }
+        val visionText = runMlKitOcr(sheet)
+        sheet.recycle()
+
+        for (block in visionText.textBlocks) {
+            for (line in block.lines) {
+                for (element in line.elements) {
+                    val box = element.boundingBox ?: continue
+                    val raw = element.text.trim().uppercase()
+                    val letter = parseSingleTileLetter(raw) ?: continue
+                    val cx = box.centerX()
+                    val cy = box.centerY()
+                    // Map deterministically to nearest slot center inside SLOT_SIZE bounds
+                    var bestIdx = -1
+                    var bestDist = Int.MAX_VALUE
+                    for (i in slotCenters.indices) {
+                        val (sx, sy) = slotCenters[i]
+                        if (abs(cx - sx) <= SLOT_SIZE * 0.65f && abs(cy - sy) <= SLOT_SIZE * 0.65f) {
+                            val d = abs(cx - sx) + abs(cy - sy)
+                            if (d < bestDist) {
+                                bestDist = d
+                                bestIdx = i
+                            }
+                        }
+                    }
+                    if (bestIdx >= 0 && hits[bestIdx].letter == null) {
+                        hits[bestIdx] = GlyphOcrHit(letter = letter, confidence = 90, isAmbiguous = false)
+                    }
+                }
+            }
+        }
+
+        // Fallback single-tile retry pass for any slot missed on the contact sheet
+        for (i in 0 until count) {
+            if (hits[i].letter == null) {
+                val strictBin = binarizeGlyph(rawGlyphs[i], strictThreshold = true)
+                val retry1 = recognizeSingleGlyph(strictBin)
+                strictBin.recycle()
+                if (retry1 != null) {
+                    hits[i] = GlyphOcrHit(letter = retry1, confidence = 78, isAmbiguous = false)
+                } else {
+                    // Try raw color glyph padded onto white canvas (sometimes ML Kit prefers antialiased edges)
+                    val retry2 = recognizeSingleGlyph(rawGlyphs[i])
+                    if (retry2 != null) {
+                        hits[i] = GlyphOcrHit(letter = retry2, confidence = 64, isAmbiguous = true)
+                    }
+                }
+            }
+        }
+
+        return hits
+    }
+
+    private suspend fun recognizeSingleGlyph(glyph: Bitmap): Char? {
+        val canvasSize = 180
+        val padded = Bitmap.createBitmap(canvasSize, canvasSize, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(padded)
+        canvas.drawColor(Color.WHITE)
+        val drawSize = 96
+        val off = (canvasSize - drawSize) / 2
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+        canvas.drawBitmap(glyph, null, Rect(off, off, off + drawSize, off + drawSize), paint)
+
+        val text = runMlKitOcr(padded)
+        padded.recycle()
+        val combined = text.text.trim().uppercase().replace(" ", "")
+        return parseSingleTileLetter(combined)
+            ?: combined.firstNotNullOfOrNull { parseSingleTileLetter(it.toString()) }
+    }
+
+    // --- Individual 7-Tile Rack Slicing & OCR ---
+
+    private suspend fun extractRackByIndividualSlicing(
+        bitmap: Bitmap,
+        searchTop: Int,
+        searchBottom: Int
+    ): Pair<RackScanResult, Rect?> {
+        val w = bitmap.width
+        val safeTop = searchTop.coerceIn(0, bitmap.height - 1)
+        val safeBottom = searchBottom.coerceIn(safeTop + 1, bitmap.height)
+        val height = safeBottom - safeTop
+
+        // Step 1: Project warm tile-face density across rows to isolate the exact rack tile band
+        val rowTileRatio = FloatArray(height)
+        val xMargin = (w * 0.02f).roundToInt()
+        val xEnd = (w * 0.98f).roundToInt().coerceAtLeast(xMargin + 1)
+        for (y in safeTop until safeBottom step 2) {
+            var tilePx = 0
+            var totalPx = 0
+            for (x in xMargin until xEnd step 4) {
+                val p = bitmap.getPixel(x, y)
+                if (BoardScanGeometry.isTileFaceColor(Color.red(p), Color.green(p), Color.blue(p))) {
+                    tilePx++
+                }
+                totalPx++
+            }
+            val ratio = if (totalPx > 0) tilePx.toFloat() / totalPx else 0f
+            rowTileRatio[y - safeTop] = ratio
+            if (y - safeTop + 1 < rowTileRatio.size) rowTileRatio[y - safeTop + 1] = ratio
+        }
+
+        val smoothedRows = BoardScanGeometry.smooth1D(rowTileRatio, 4)
+        var peakRow = -1
+        var peakVal = 0f
+        for (i in smoothedRows.indices) {
+            if (smoothedRows[i] > peakVal) {
+                peakVal = smoothedRows[i]
+                peakRow = i
+            }
+        }
+
+        if (peakRow < 0 || peakVal < 0.25f) {
+            return RackScanResult(
+                rack = "",
+                letterCount = 0,
+                blankCount = 0,
+                confidenceNote = "No rack strip found below the board. Try manual crop or Rack scan.",
+                rackTiles = emptyList(),
+                rackConfidence = 0
+            ) to null
+        }
+
+        val bandThresh = (peakVal * 0.45f).coerceAtLeast(0.18f)
+        var bandTopLocal = peakRow
+        while (bandTopLocal > 0 && smoothedRows[bandTopLocal] >= bandThresh) bandTopLocal--
+        var bandBottomLocal = peakRow
+        while (bandBottomLocal < smoothedRows.lastIndex && smoothedRows[bandBottomLocal] >= bandThresh) bandBottomLocal++
+
+        val bandTop = (safeTop + bandTopLocal).coerceIn(0, bitmap.height - 2)
+        val bandBottom = (safeTop + bandBottomLocal).coerceIn(bandTop + 10, bitmap.height)
+        val bandH = bandBottom - bandTop
+
+        // Step 2: Project warm tile-face density across columns to slice individual tiles
+        val colTileRatio = FloatArray(w)
+        for (x in 0 until w) {
+            var tilePx = 0
+            var totalPx = 0
+            for (y in bandTop until bandBottom step max(1, bandH / 24)) {
+                val p = bitmap.getPixel(x, y)
+                if (BoardScanGeometry.isTileFaceColor(Color.red(p), Color.green(p), Color.blue(p))) {
+                    tilePx++
+                }
+                totalPx++
+            }
+            colTileRatio[x] = if (totalPx > 0) tilePx.toFloat() / totalPx else 0f
+        }
+
+        val spans = BoardScanGeometry.segmentRackSpans(
+            colTileRatio = colTileRatio,
+            minX = xMargin,
+            maxX = min(w - 1, xEnd),
+            threshold = 0.30f
+        )
+
+        if (spans.isEmpty()) {
+            return RackScanResult(
+                rack = "",
+                letterCount = 0,
+                blankCount = 0,
+                confidenceNote = "Rack detected but individual tiles couldn't be separated.",
+                rackTiles = emptyList(),
+                rackConfidence = 15
+            ) to Rect(xMargin, bandTop, xEnd, bandBottom)
+        }
+
+        val rackBounds = Rect(
+            spans.first().start.coerceAtLeast(0),
+            bandTop,
+            spans.last().end.coerceAtMost(bitmap.width),
+            bandBottom
+        )
+
+        // Step 3: Crop every individual tile to its upper-center glyph zone (remove subscript!)
+        val slices = spans.mapIndexed { idx, span ->
+            val tileW = span.length.coerceAtLeast(12)
+            val colorThumb = Bitmap.createBitmap(
+                bitmap,
+                span.start.coerceIn(0, bitmap.width - tileW),
+                bandTop,
+                tileW,
+                bandH.coerceAtLeast(12)
+            )
+            val cropRect = BoardScanGeometry.computeRackGlyphCrop(colorThumb.width, colorThumb.height)
+            val glyphCrop = Bitmap.createBitmap(
+                colorThumb,
+                cropRect[0],
+                cropRect[1],
+                (cropRect[2] - cropRect[0]).coerceAtLeast(8),
+                (cropRect[3] - cropRect[1]).coerceAtLeast(8)
+            )
+            val bin = binarizeGlyph(glyphCrop, strictThreshold = false)
+            val inkRatio = measureInkRatio(bin)
+            val isBlank = inkRatio < 0.028f
+            RackSliceWork(
+                slotIndex = idx,
+                colorThumb = colorThumb,
+                glyphCrop = glyphCrop,
+                binarizedGlyph = bin,
+                inkRatio = inkRatio,
+                isLikelyBlank = isBlank
+            )
+        }
+
+        val nonBlankSlices = slices.filterNot { it.isLikelyBlank }
+        val rackHits = recognizeGlyphBatch(
+            rawGlyphs = nonBlankSlices.map { it.glyphCrop },
+            binarizedGlyphs = nonBlankSlices.map { it.binarizedGlyph }
+        )
+
+        val hitBySlot = mutableMapOf<Int, GlyphOcrHit>()
+        nonBlankSlices.forEachIndexed { idx, slice ->
+            hitBySlot[slice.slotIndex] = rackHits[idx]
+        }
+
+        val debugTiles = mutableListOf<RackTileDebug>()
+        val rackChars = StringBuilder()
+        var blanks = 0
+        var confSum = 0
+
+        for (slice in slices) {
+            if (slice.isLikelyBlank) {
+                rackChars.append('?')
+                blanks++
+                confSum += 72
+                debugTiles.add(
+                    RackTileDebug(
+                        slotIndex = slice.slotIndex,
+                        cropBitmap = slice.colorThumb,
+                        letter = '?',
+                        isBlank = true,
+                        confidence = 72,
+                        isAmbiguous = true
+                    )
+                )
+            } else {
+                val hit = hitBySlot[slice.slotIndex] ?: GlyphOcrHit(null, 0, true)
+                val ch = hit.letter
+                if (ch != null) {
+                    rackChars.append(ch)
+                    confSum += hit.confidence
+                }
+                debugTiles.add(
+                    RackTileDebug(
+                        slotIndex = slice.slotIndex,
+                        cropBitmap = slice.colorThumb,
+                        letter = ch,
+                        isBlank = false,
+                        confidence = hit.confidence,
+                        isAmbiguous = hit.isAmbiguous || ch == null
+                    )
+                )
+            }
+            slice.glyphCrop.recycle()
+            slice.binarizedGlyph.recycle()
+        }
+
+        val rackStr = rackChars.toString()
+        val avgConf = if (slices.isNotEmpty()) confSum / slices.size else 0
+        val rackConfidence = when {
+            rackStr.length == MAX_RACK_TILES -> avgConf.coerceIn(45, 98)
+            rackStr.length >= 5 -> (avgConf * 0.85f).roundToInt().coerceIn(30, 88)
+            rackStr.isNotEmpty() -> (avgConf * 0.65f).roundToInt().coerceIn(18, 70)
+            else -> 0
+        }
+
+        val note = when {
+            rackStr.length == MAX_RACK_TILES -> "Detected full 7-tile rack \"$rackStr\"."
+            rackStr.isNotEmpty() -> "Detected ${rackStr.length}/${slices.size} rack tiles \"$rackStr\" — review thumbnails to fill any missed letters."
+            else -> "Sliced ${slices.size} rack slots, but OCR couldn't read letters cleanly."
+        }
+
+        return RackScanResult(
+            rack = rackStr,
+            letterCount = rackStr.count { it in 'A'..'Z' },
+            blankCount = blanks,
+            confidenceNote = note,
+            rackTiles = debugTiles,
+            rackConfidence = rackConfidence
+        ) to rackBounds
+    }
+
+    private fun computeOverallConfidence(
+        alignmentConf: Int,
+        avgBoardTileConf: Int,
+        boardTilesDetected: Int,
+        ambiguousCount: Int,
+        rackConf: Int,
+        rackLength: Int
+    ): Int {
+        val boardPart = if (boardTilesDetected > 0) avgBoardTileConf else (alignmentConf * 0.8f).roundToInt()
+        val raw = (alignmentConf * 0.35f) + (boardPart * 0.30f) + (rackConf * 0.35f)
+        val ambPenalty = (ambiguousCount * 3).coerceAtMost(24)
+        val shortRackPenalty = if (rackLength < 5) 10 else 0
+        return (raw - ambPenalty - shortRackPenalty).roundToInt().coerceIn(12, 98)
+    }
+
+    private fun detectGameModeFromWarpedBoard(warpedBoard: Bitmap): GameMode? {
         return try {
-            val cw = bounds.width().toFloat() / SIZE
-            val ch = bounds.height().toFloat() / SIZE
             var scrabbleScore = 0
             var wwfScore = 0
-
             val cornerPairs = listOf(0 to 0, 0 to 14, 14 to 0, 14 to 14)
             for ((r, c) in cornerPairs) {
-                val px = (bounds.left + (c + 0.5f) * cw).toInt().coerceIn(0, bitmap.width - 1)
-                val py = (bounds.top + (r + 0.5f) * ch).toInt().coerceIn(0, bitmap.height - 1)
-                val color = bitmap.getPixel(px, py)
-                val red = Color.red(color)
-                val green = Color.green(color)
-                val blue = Color.blue(color)
+                val px = (c + 0.5f) * CELL_PX
+                val py = (r + 0.5f) * CELL_PX
+                val p = warpedBoard.getPixel(px.toInt(), py.toInt())
+                val red = Color.red(p)
+                val green = Color.green(p)
+                val blue = Color.blue(p)
                 if (red > green + 40 && red > blue + 35) scrabbleScore += 2
                 else if (green > red + 25 && green > blue + 15) wwfScore += 1
             }
 
             val wwfTwPairs = listOf(0 to 3, 3 to 0, 0 to 11, 11 to 0)
             for ((r, c) in wwfTwPairs) {
-                val px = (bounds.left + (c + 0.5f) * cw).toInt().coerceIn(0, bitmap.width - 1)
-                val py = (bounds.top + (r + 0.5f) * ch).toInt().coerceIn(0, bitmap.height - 1)
-                val color = bitmap.getPixel(px, py)
-                val red = Color.red(color)
-                val green = Color.green(color)
-                val blue = Color.blue(color)
-                if (red > green + 25 && green > blue + 25) wwfScore += 2 // Orange TW
-                else if (blue > red + 25) scrabbleScore += 2 // Light-blue DL
+                val px = (c + 0.5f) * CELL_PX
+                val py = (r + 0.5f) * CELL_PX
+                val p = warpedBoard.getPixel(px.toInt(), py.toInt())
+                val red = Color.red(p)
+                val green = Color.green(p)
+                val blue = Color.blue(p)
+                if (red > green + 25 && green > blue + 25) wwfScore += 2
+                else if (blue > red + 25) scrabbleScore += 2
             }
 
             when {
-                wwfScore > scrabbleScore + 2 -> com.example.data.GameMode.WWF
-                scrabbleScore >= 2 -> com.example.data.GameMode.SCRABBLE_US
+                wwfScore > scrabbleScore + 2 -> GameMode.WWF
+                scrabbleScore >= 2 -> GameMode.SCRABBLE_US
                 else -> null
             }
         } catch (_: Exception) {
@@ -215,78 +1113,17 @@ object OcrBoardScanner {
         }
     }
 
-    /**
-     * Dedicated 7-tile rack screenshot detector. Works on both full portrait game screenshots
-     * (Scrabble GO, Scrabble Classic, Words With Friends) and tightly cropped rack screenshots.
-     */
-    suspend fun scanRackScreenshot(context: Context, uri: Uri): Result<RackScanResult> =
-        withContext(Dispatchers.IO) {
-            try {
-                val bitmap = decodeScaledBitmap(context, uri, maxDimension = 1440)
-                    ?: return@withContext Result.failure(IllegalArgumentException("Could not decode image"))
-
-                val aspect = bitmap.height.toFloat() / max(1, bitmap.width)
-                val isCroppedRackStrip = aspect < 0.65f
-                val visionText = runMlKitOcr(bitmap)
-
-                val primaryTop = if (isCroppedRackStrip) 0 else (bitmap.height * 0.60f).toInt()
-                val primaryBottom = if (isCroppedRackStrip) bitmap.height else (bitmap.height * 0.96f).toInt()
-
-                var rackResult = extractSevenTileRack(
-                    bitmap = bitmap,
-                    visionText = visionText,
-                    searchTop = primaryTop,
-                    searchBottom = primaryBottom
-                )
-
-                // If nothing found in the lower band of a full screenshot, fall back to scanning the whole image
-                if (rackResult.rack.isEmpty() && !isCroppedRackStrip) {
-                    rackResult = extractSevenTileRack(
-                        bitmap = bitmap,
-                        visionText = visionText,
-                        searchTop = 0,
-                        searchBottom = bitmap.height
-                    )
-                }
-
-                // Final pass: if ML Kit saw almost nothing (e.g., stylized tile font), crop the detected
-                // horizontal tile band and upscale 2x before running OCR again.
-                if (rackResult.rack.length < 3) {
-                    val boostedBand = findBrightTileStrip(bitmap, primaryTop, primaryBottom)
-                    if (boostedBand != null && boostedBand.height() > 16) {
-                        val cropped = Bitmap.createBitmap(
-                            bitmap,
-                            boostedBand.left,
-                            boostedBand.top,
-                            boostedBand.width(),
-                            boostedBand.height()
-                        )
-                        val upscaled = Bitmap.createScaledBitmap(
-                            cropped,
-                            min(1800, cropped.width * 2),
-                            min(800, cropped.height * 2),
-                            true
-                        )
-                        val retryText = runMlKitOcr(upscaled)
-                        val retryResult = extractSevenTileRack(
-                            bitmap = upscaled,
-                            visionText = retryText,
-                            searchTop = 0,
-                            searchBottom = upscaled.height
-                        )
-                        if (retryResult.rack.length > rackResult.rack.length) {
-                            rackResult = retryResult
-                        }
-                        if (upscaled !== cropped) upscaled.recycle()
-                        cropped.recycle()
-                    }
-                }
-
-                Result.success(rackResult)
-            } catch (e: Exception) {
-                Result.failure(e)
-            }
+    private fun parseSingleTileLetter(raw: String): Char? {
+        if (raw.length != 1) return null
+        return when (val ch = raw[0]) {
+            in 'A'..'Z' -> ch
+            '0' -> 'O'
+            '|', '1' -> 'I'
+            '5' -> 'S'
+            '8' -> 'B'
+            else -> null
         }
+    }
 
     private suspend fun runMlKitOcr(bitmap: Bitmap): Text {
         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -306,315 +1143,6 @@ object OcrBoardScanner {
         }
     }
 
-    /**
-     * Groups single-letter tile glyphs along a shared horizontal baseline inside [searchTop, searchBottom],
-     * filters out tiny subscript point values & UI words, and inspects bright gaps for blank ('?') tiles.
-     */
-    private fun extractSevenTileRack(
-        bitmap: Bitmap,
-        visionText: Text,
-        searchTop: Int,
-        searchBottom: Int
-    ): RackScanResult {
-        val candidates = mutableListOf<RackGlyph>()
-
-        for (block in visionText.textBlocks) {
-            for (line in block.lines) {
-                for (element in line.elements) {
-                    val box = element.boundingBox ?: continue
-                    val cy = box.centerY()
-                    if (cy < searchTop || cy > searchBottom) continue
-
-                    val rawUpper = element.text.trim().uppercase()
-                    if (rawUpper in ignoredUiWords) continue
-
-                    // Pure numeric token? Ignore (these are tile point values or scores)
-                    if (rawUpper.all { it.isDigit() }) continue
-
-                    // Single letter token on a rack tile
-                    val single = parseSingleTileLetter(rawUpper)
-                    if (single != null) {
-                        val isLikelyTile = isLikelyPlacedTile(
-                            bitmap,
-                            box.centerX(),
-                            box.centerY(),
-                            max(6, (box.height() * 0.45f).toInt())
-                        )
-                        if (isLikelyTile || (searchBottom - searchTop) < bitmap.height * 0.5f) {
-                            candidates.add(RackGlyph(single, box))
-                        }
-                    } else if (rawUpper.length in 2..MAX_RACK_TILES && rawUpper.all { it in 'A'..'Z' }) {
-                        // Sometimes ML Kit merges adjacent rack letters into one token (e.g. "SAT")
-                        val stepW = box.width().toFloat() / rawUpper.length
-                        rawUpper.forEachIndexed { idx, ch ->
-                            val subBox = Rect(
-                                (box.left + idx * stepW).roundToInt(),
-                                box.top,
-                                (box.left + (idx + 1) * stepW).roundToInt(),
-                                box.bottom
-                            )
-                            if (isLikelyPlacedTile(bitmap, subBox.centerX(), subBox.centerY(), max(6, (stepW * 0.35f).toInt()))) {
-                                candidates.add(RackGlyph(ch, subBox))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (candidates.isEmpty()) {
-            // Even with 0 letters, check if there is a pure row of blank tiles
-            val blankOnly = detectBlankOnlyRack(bitmap, searchTop, searchBottom)
-            return if (blankOnly > 0) {
-                RackScanResult(
-                    rack = "?".repeat(min(2, blankOnly)),
-                    letterCount = 0,
-                    blankCount = min(2, blankOnly),
-                    confidenceNote = "Detected bright tile slots without letters — verify manually."
-                )
-            } else {
-                RackScanResult(
-                    rack = "",
-                    letterCount = 0,
-                    blankCount = 0,
-                    confidenceNote = "No rack tiles detected. Try cropping tightly around the 7-tile rack."
-                )
-            }
-        }
-
-        // Cluster candidates by similar vertical center (row baseline) and prefer the row with the largest
-        // tile glyphs and up to 7 evenly spaced elements.
-        val sortedByY = candidates.sortedBy { it.box.centerY() }
-        val rows = mutableListOf<MutableList<RackGlyph>>()
-        for (glyph in sortedByY) {
-            val matchingRow = rows.firstOrNull { row ->
-                val avgY = row.map { it.box.centerY() }.average()
-                val avgH = row.map { it.box.height() }.average()
-                abs(glyph.box.centerY() - avgY) <= max(24.0, avgH * 0.65)
-            }
-            if (matchingRow != null) matchingRow.add(glyph) else rows.add(mutableListOf(glyph))
-        }
-
-        val bestRow = rows.maxByOrNull { row ->
-            val maxH = row.maxOf { it.box.height() }
-            val filtered = row.filter { it.box.height() >= maxH * 0.52f }
-            // Score favors rows with 3..7 tall glyphs
-            filtered.size.coerceAtMost(MAX_RACK_TILES) * 100 + filtered.sumOf { it.box.height() }
-        } ?: emptyList()
-
-        // Filter out tiny corner subscript numerals misclassified as letters (e.g. '1'->'I', '5'->'S')
-        val maxGlyphHeight = bestRow.maxOfOrNull { it.box.height() } ?: 1
-        val tallGlyphs = bestRow
-            .filter { it.box.height() >= maxGlyphHeight * 0.58f }
-            .sortedBy { it.box.centerX() }
-
-        // Deduplicate glyphs sitting practically on top of the same X coordinate (keep tallest)
-        val deduped = mutableListOf<RackGlyph>()
-        val estimatedSlotW = estimateSlotWidth(tallGlyphs, bitmap.width)
-        for (g in tallGlyphs) {
-            val last = deduped.lastOrNull()
-            if (last != null && abs(g.box.centerX() - last.box.centerX()) < estimatedSlotW * 0.42f) {
-                if (g.box.height() > last.box.height()) {
-                    deduped[deduped.lastIndex] = g
-                }
-            } else {
-                deduped.add(g)
-            }
-        }
-
-        // Now detect any blank/wildcard ('?') tiles sitting in empty horizontal gaps between/beside detected letters
-        val finalChars = mutableListOf<Char>()
-        var blankCount = 0
-        val avgCenterY = deduped.map { it.box.centerY() }.average().roundToInt()
-
-        for (idx in deduped.indices) {
-            val cur = deduped[idx]
-            // Check inner gap between previous tile and current tile
-            if (idx > 0 && finalChars.size < MAX_RACK_TILES && blankCount < 2) {
-                val prev = deduped[idx - 1]
-                val gap = cur.box.centerX() - prev.box.centerX()
-                val missingSlots = ((gap / estimatedSlotW) - 1f).roundToInt().coerceIn(0, 2)
-                for (m in 1..missingSlots) {
-                    if (finalChars.size >= MAX_RACK_TILES || blankCount >= 2) break
-                    val probeX = (prev.box.centerX() + m * (gap / (missingSlots + 1f))).roundToInt()
-                    if (isLikelyBlankTile(bitmap, probeX, avgCenterY, (estimatedSlotW * 0.30f).toInt())) {
-                        finalChars.add('?')
-                        blankCount++
-                    }
-                }
-            }
-            if (finalChars.size < MAX_RACK_TILES) {
-                finalChars.add(cur.letter)
-            }
-        }
-
-        // Check one slot immediately left & right for leading/trailing blank tiles
-        if (deduped.isNotEmpty() && finalChars.size < MAX_RACK_TILES && blankCount < 2) {
-            val rightX = (deduped.last().box.centerX() + estimatedSlotW).roundToInt()
-            if (rightX < bitmap.width - 10 &&
-                isLikelyBlankTile(bitmap, rightX, avgCenterY, (estimatedSlotW * 0.30f).toInt())
-            ) {
-                finalChars.add('?')
-                blankCount++
-            }
-        }
-        if (deduped.isNotEmpty() && finalChars.size < MAX_RACK_TILES && blankCount < 2) {
-            val leftX = (deduped.first().box.centerX() - estimatedSlotW).roundToInt()
-            if (leftX > 10 &&
-                isLikelyBlankTile(bitmap, leftX, avgCenterY, (estimatedSlotW * 0.30f).toInt())
-            ) {
-                finalChars.add(0, '?')
-                blankCount++
-            }
-        }
-
-        val rackStr = finalChars.joinToString("")
-        val letterCount = rackStr.count { it in 'A'..'Z' }
-        val note = when {
-            rackStr.length == MAX_RACK_TILES && blankCount > 0 ->
-                "Detected full 7-tile rack \"$rackStr\" ($blankCount blank tile${if (blankCount > 1) "s" else ""})."
-            rackStr.length == MAX_RACK_TILES ->
-                "Detected full 7-tile rack \"$rackStr\"."
-            rackStr.isNotEmpty() ->
-                "Detected ${rackStr.length} tiles \"$rackStr\". Tap to verify or add any missed tiles."
-            else ->
-                "Could not clearly read rack letters. Try cropping tightly to the tile rack."
-        }
-
-        return RackScanResult(
-            rack = rackStr,
-            letterCount = letterCount,
-            blankCount = blankCount,
-            confidenceNote = note
-        )
-    }
-
-    private fun estimateSlotWidth(glyphs: List<RackGlyph>, bitmapWidth: Int): Float {
-        if (glyphs.size >= 2) {
-            val diffs = mutableListOf<Int>()
-            for (i in 1 until glyphs.size) {
-                val d = glyphs[i].box.centerX() - glyphs[i - 1].box.centerX()
-                if (d in (bitmapWidth / 16)..(bitmapWidth / 4)) {
-                    diffs.add(d)
-                }
-            }
-            if (diffs.isNotEmpty()) {
-                diffs.sort()
-                return diffs[diffs.size / 2].toFloat()
-            }
-        }
-        // Typical 7-tile mobile rack fills ~88% of screen width
-        return (bitmapWidth * 0.88f) / MAX_RACK_TILES
-    }
-
-    private fun parseSingleTileLetter(raw: String): Char? {
-        if (raw.length != 1) return null
-        return when (val ch = raw[0]) {
-            in 'A'..'Z' -> ch
-            '0' -> 'O'
-            '|' -> 'I'
-            else -> null
-        }
-    }
-
-    private fun detectBlankOnlyRack(bitmap: Bitmap, top: Int, bottom: Int): Int {
-        val strip = findBrightTileStrip(bitmap, top, bottom) ?: return 0
-        val cy = strip.centerY()
-        val slotW = strip.width() / MAX_RACK_TILES.toFloat()
-        var count = 0
-        for (i in 0 until MAX_RACK_TILES) {
-            val cx = (strip.left + (i + 0.5f) * slotW).roundToInt()
-            if (isLikelyBlankTile(bitmap, cx, cy, (slotW * 0.28f).toInt())) count++
-        }
-        return count
-    }
-
-    private fun findBrightTileStrip(bitmap: Bitmap, top: Int, bottom: Int): Rect? {
-        val safeTop = top.coerceIn(0, bitmap.height - 1)
-        val safeBottom = bottom.coerceIn(safeTop + 1, bitmap.height)
-        val w = bitmap.width
-        val rowBrightFraction = FloatArray(safeBottom - safeTop)
-        var bestRowIdx = -1
-        var bestFraction = 0f
-
-        for (y in safeTop until safeBottom step 2) {
-            var bright = 0
-            var total = 0
-            for (x in (w * 0.04f).toInt() until (w * 0.96f).toInt() step 8) {
-                val p = bitmap.getPixel(x, y)
-                val r = Color.red(p)
-                val g = Color.green(p)
-                val b = Color.blue(p)
-                val luma = r * 0.299 + g * 0.587 + b * 0.114
-                if (luma > 165 || (r > 180 && g > 140 && b < 135)) bright++
-                total++
-            }
-            val frac = if (total > 0) bright.toFloat() / total else 0f
-            rowBrightFraction[y - safeTop] = frac
-            if (frac > bestFraction) {
-                bestFraction = frac
-                bestRowIdx = y - safeTop
-            }
-        }
-
-        if (bestRowIdx < 0 || bestFraction < 0.35f) return null
-        val threshold = bestFraction * 0.55f
-        var stripTop = bestRowIdx
-        while (stripTop > 0 && rowBrightFraction[stripTop] >= threshold) stripTop--
-        var stripBottom = bestRowIdx
-        while (stripBottom < rowBrightFraction.lastIndex && rowBrightFraction[stripBottom] >= threshold) stripBottom++
-
-        val padY = 12
-        return Rect(
-            (w * 0.02f).toInt(),
-            (safeTop + stripTop - padY).coerceAtLeast(0),
-            (w * 0.98f).toInt(),
-            (safeTop + stripBottom + padY).coerceAtMost(bitmap.height)
-        )
-    }
-
-    /**
-     * Checks whether (cx, cy) sits on a bright cream/ivory/wood/amber tile face WITHOUT dark ink
-     * strokes in the center — distinguishing blank/wildcard tiles from empty background slots.
-     */
-    private fun isLikelyBlankTile(bitmap: Bitmap, cx: Int, cy: Int, radius: Int): Boolean {
-        if (radius < 4) return false
-        val cornerOffsets = listOf(
-            -radius to -radius,
-            radius to -radius,
-            -radius to radius,
-            radius to radius
-        )
-        var brightCorners = 0
-        for ((dx, dy) in cornerOffsets) {
-            val px = (cx + dx).coerceIn(0, bitmap.width - 1)
-            val py = (cy + dy).coerceIn(0, bitmap.height - 1)
-            val p = bitmap.getPixel(px, py)
-            val r = Color.red(p)
-            val g = Color.green(p)
-            val b = Color.blue(p)
-            val luma = r * 0.299 + g * 0.587 + b * 0.114
-            if (luma > 165 || (r > 180 && g > 140 && b < 135)) brightCorners++
-        }
-        if (brightCorners < 3) return false
-
-        // Center must be mostly uniform & bright (no dark printed letter glyph)
-        var darkCenterPixels = 0
-        var totalCenter = 0
-        val innerR = max(3, radius / 2)
-        val step = max(1, innerR / 3)
-        for (dy in -innerR..innerR step step) {
-            for (dx in -innerR..innerR step step) {
-                val px = (cx + dx).coerceIn(0, bitmap.width - 1)
-                val py = (cy + dy).coerceIn(0, bitmap.height - 1)
-                val luma = luma(bitmap.getPixel(px, py))
-                if (luma < 115) darkCenterPixels++
-                totalCenter++
-            }
-        }
-        return totalCenter > 0 && darkCenterPixels.toFloat() / totalCenter < 0.08f
-    }
-
     private fun decodeScaledBitmap(context: Context, uri: Uri, maxDimension: Int): Bitmap? {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use {
@@ -629,77 +1157,5 @@ object OcrBoardScanner {
         return context.contentResolver.openInputStream(uri)?.use {
             BitmapFactory.decodeStream(it, null, decodeOpts)
         }
-    }
-
-    private fun detectBoardBounds(bitmap: Bitmap): Rect {
-        val w = bitmap.width
-        val h = bitmap.height
-        val aspect = h.toFloat() / max(1, w)
-        if (aspect < 1.25f) {
-            val side = min(w, h)
-            val left = (w - side) / 2
-            val top = (h - side) / 2
-            return Rect(left, top, left + side, top + side)
-        }
-
-        val scanTop = (h * 0.10f).toInt()
-        val scanBottom = (h * 0.78f).toInt()
-        var bestStartY = (h * 0.22f).toInt()
-        val boardSize = (w * 0.96f).toInt()
-        val left = (w - boardSize) / 2
-
-        var bestScore = -1.0
-        val step = max(4, h / 120)
-        var y = scanTop
-        while (y + boardSize <= scanBottom + (boardSize / 5)) {
-            var score = 0.0
-            for (dy in listOf(0.15f, 0.35f, 0.5f, 0.65f, 0.85f)) {
-                val sampleY = (y + boardSize * dy).toInt().coerceIn(0, h - 1)
-                var prevLuma = luma(bitmap.getPixel(left, sampleY))
-                var x = left + 8
-                while (x < left + boardSize) {
-                    val cur = luma(bitmap.getPixel(x, sampleY))
-                    score += abs(cur - prevLuma)
-                    prevLuma = cur
-                    x += 12
-                }
-            }
-            if (score > bestScore) {
-                bestScore = score
-                bestStartY = y
-            }
-            y += step
-        }
-
-        val clampedTop = bestStartY.coerceIn(0, max(0, h - boardSize))
-        return Rect(left, clampedTop, min(w, left + boardSize), min(h, clampedTop + boardSize))
-    }
-
-    private fun isLikelyPlacedTile(bitmap: Bitmap, cx: Int, cy: Int, radius: Int): Boolean {
-        val safeR = max(4, radius)
-        val offsets = listOf(
-            -safeR to -safeR,
-            safeR to -safeR,
-            -safeR to safeR,
-            safeR to safeR
-        )
-        var brightCount = 0
-        for ((dx, dy) in offsets) {
-            val px = (cx + dx).coerceIn(0, bitmap.width - 1)
-            val py = (cy + dy).coerceIn(0, bitmap.height - 1)
-            val pixel = bitmap.getPixel(px, py)
-            val r = Color.red(pixel)
-            val g = Color.green(pixel)
-            val b = Color.blue(pixel)
-            val brightness = (r * 0.299 + g * 0.587 + b * 0.114)
-            if (brightness > 155 || (r > 175 && g > 135 && b < 130)) {
-                brightCount++
-            }
-        }
-        return brightCount >= 2
-    }
-
-    private fun luma(pixel: Int): Double {
-        return Color.red(pixel) * 0.299 + Color.green(pixel) * 0.587 + Color.blue(pixel) * 0.114
     }
 }

@@ -68,7 +68,8 @@ fun ScrabbleBoardGrid(
     mode: GameMode,
     showCoordinates: Boolean,
     onCellClick: (Int, Int) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    ambiguousCells: Set<Pair<Int, Int>> = emptySet()
 ) {
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -144,6 +145,7 @@ fun ScrabbleBoardGrid(
                                 bonus = bonus,
                                 preview = preview,
                                 mode = mode,
+                                isAmbiguous = (r to c) in ambiguousCells,
                                 onClick = { onCellClick(r, c) },
                                 modifier = Modifier
                                     .weight(1f)
@@ -163,6 +165,7 @@ private fun BoardSquareCell(
     bonus: BonusType,
     preview: PlacedTile?,
     mode: GameMode,
+    isAmbiguous: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -184,14 +187,25 @@ private fun BoardSquareCell(
         else -> bonusSquareColor(bonus, mode)
     }
 
+    val borderWidth = when {
+        isAmbiguous -> 1.8.dp
+        isPreview -> 0.9.dp
+        else -> 0.4.dp
+    }
+    val borderColor = when {
+        isAmbiguous -> Color(0xFFFFB74D)
+        isPreview -> Color(0xFFFFF2B2)
+        else -> BoardGridLine
+    }
+
     Box(
         modifier = modifier
             .scale(scale)
             .clip(RoundedCornerShape(3.dp))
             .background(bgColor)
             .border(
-                width = if (isPreview) 0.9.dp else 0.4.dp,
-                color = if (isPreview) Color(0xFFFFF2B2) else BoardGridLine,
+                width = borderWidth,
+                color = borderColor,
                 shape = RoundedCornerShape(3.dp)
             )
             .clickable(onClick = onClick),
