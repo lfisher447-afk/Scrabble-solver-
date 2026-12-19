@@ -127,4 +127,53 @@ class SolverEngineUnitTest {
         assertFalse(com.example.data.UpdateChecker.isNewerVersion("v1.0.2", "1.0.2"))
         assertFalse(com.example.data.UpdateChecker.isNewerVersion("v1.0.1", "1.0.2"))
     }
+
+    @Test
+    fun wordTrie_findsFrontAndBackHooks() {
+        val trie = WordTrie()
+        listOf("AT", "CAT", "BAT", "ATE", "SATE", "CATS").forEach { trie.insert(it) }
+        val atHooks = trie.findHooks("AT")
+        assertTrue(atHooks.frontHooks.containsAll(listOf('B', 'C')))
+        assertTrue(atHooks.backHooks.contains('E'))
+
+        val catHooks = trie.findHooks("CAT")
+        assertTrue(catHooks.backHooks.contains('S'))
+    }
+
+    @Test
+    fun tileBagTracker_countsUnseenAndEvaluatesLeave() {
+        val board = BoardLayout.emptyTileGrid()
+        board[7][7] = BoardCell('Q', isBlank = false)
+        board[7][8] = BoardCell('I', isBlank = false)
+        val scrabbleSnap = com.example.data.TileBagTracker.computeSnapshot(board, "A?Z", GameMode.SCRABBLE_US)
+        assertEquals(100, scrabbleSnap.totalInGame)
+        assertEquals(2, scrabbleSnap.totalOnBoard)
+        assertEquals(3, scrabbleSnap.totalInRack)
+        assertEquals(95, scrabbleSnap.totalUnseen)
+        assertEquals(1, scrabbleSnap.blanksUnseen)
+        assertTrue(scrabbleSnap.entries.first { it.symbol == 'Q' }.isDepleted)
+        assertTrue(scrabbleSnap.entries.first { it.symbol == 'Z' }.isDepleted)
+
+        val wwfSnap = com.example.data.TileBagTracker.computeSnapshot(board, "", GameMode.WWF)
+        assertEquals(104, wwfSnap.totalInGame)
+        assertEquals(102, wwfSnap.totalUnseen)
+
+        val strongLeave = com.example.data.TileBagTracker.evaluateRackLeave("ERS?", GameMode.SCRABBLE_US)
+        val awkwardLeave = com.example.data.TileBagTracker.evaluateRackLeave("QUVV", GameMode.SCRABBLE_US)
+        assertTrue("Expected ERS? leave ($strongLeave) > QUVV leave ($awkwardLeave)", strongLeave > awkwardLeave)
+    }
+
+    @Test
+    fun boardSolver_computesBreakdownAndEquity() {
+        val trie = buildSampleTrie()
+        val board = BoardLayout.emptyTileGrid()
+        "BOARD".forEachIndexed { i, ch -> board[7][5 + i] = BoardCell(ch) }
+        val bonus = BoardLayout.getStandardBoard(GameMode.SCRABBLE_US)
+        val moves = BoardSolverEngine.findBestMoves(board, bonus, "SERTIA?", trie, GameMode.SCRABBLE_US)
+        assertTrue(moves.isNotEmpty())
+        val top = moves.first()
+        val crossSum = top.crossWordScores.sumOf { it.second }
+        assertEquals(top.score, top.mainWordScore + crossSum + top.bingoBonusApplied)
+        assertEquals(top.score + top.leaveScore, top.equityScore, 0.2)
+    }
 }

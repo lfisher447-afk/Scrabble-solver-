@@ -24,9 +24,20 @@ data class ChangelogEntry(
 object AppChangelog {
     val entries: List<ChangelogEntry> = listOf(
         ChangelogEntry(
-            version = "v1.0.2",
-            dateLabel = "Current Release",
+            version = "v2.0 (Unified)",
+            dateLabel = "Current Build",
             isCurrent = true,
+            highlights = listOf(
+                "Unified single-tab Solve-From-Screenshot hub with interactive 15×15 board, tactile 7-tile rack, and instant ranked moves.",
+                "Bundled full offline lexicons (178K TWL, 267K SOWPODS, 25K frequency ranks) plus 110K definitions & 112K etymologies.",
+                "Upgraded Scrabble GO solver with tournament rack-leave equity scoring, cross-word math breakdown, bonus hits, and front/back hooks.",
+                "Added live Unseen Tile Tracker (100/104 tile bag), Move Detail inspection sheet, and Word Tools sheet (Check, Unscramble & Puzzles).",
+                "Upgraded ML Kit screenshot scanner with automatic Scrabble GO vs. WWF board detection and confidence scoring."
+            )
+        ),
+        ChangelogEntry(
+            version = "v1.0.2",
+            dateLabel = "Previous",
             highlights = listOf(
                 "Upgraded to Material 3 Expressive (material3 1.5.0) with MaterialExpressiveTheme and physics-based MotionScheme.expressive().",
                 "Added Theme Studio in Settings: System/Dark/Light modes, 5 tabletop accent palettes, Material You dynamic color toggle, and expressive motion toggle.",

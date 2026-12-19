@@ -2,7 +2,6 @@ package com.example.domain.solver
 
 import com.example.data.GameMode
 import com.example.data.ScoringEngine
-import com.example.data.TrieNode
 import com.example.data.UnscrambleFilter
 import com.example.data.UnscrambleResult
 import com.example.data.WordTrie
@@ -46,8 +45,8 @@ object UnscramblerEngine {
         val path = StringBuilder(MAX_LETTERS + MAX_WILDCARDS)
         val wildcardPos = mutableListOf<Int>()
 
-        fun dfs(node: TrieNode, remainingWildcards: Int) {
-            if (node.isWord && path.length >= 2) {
+        fun dfs(node: Int, remainingWildcards: Int) {
+            if (trie.isWordAt(node) && path.length >= 2) {
                 val word = path.toString()
                 val matchesLen = exactLen == null || word.length == exactLen
                 val matchesStart = startsFilter.isEmpty() || word.startsWith(startsFilter)
@@ -78,8 +77,9 @@ object UnscramblerEngine {
             if (exactLen != null && path.length >= exactLen) return
             if (path.length >= totalRackTiles) return
 
-            for (i in 0 until 26) {
-                val child = node.children[i] ?: continue
+            var child = trie.firstChildOf(node)
+            while (child != WordTrie.NONE) {
+                val i = trie.labelIndexOf(child)
                 val ch = 'A' + i
                 if (counts[i] > 0) {
                     counts[i]--
@@ -94,6 +94,7 @@ object UnscramblerEngine {
                     wildcardPos.removeAt(wildcardPos.lastIndex)
                     path.setLength(path.length - 1)
                 }
+                child = trie.nextSiblingOf(child)
             }
         }
 

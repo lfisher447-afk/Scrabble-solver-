@@ -8,7 +8,6 @@ import com.example.data.GameMode
 import com.example.data.MoveResult
 import com.example.data.PlacedTile
 import com.example.data.ScoringEngine
-import com.example.data.TrieNode
 import com.example.data.WordTrie
 
 /**
@@ -27,24 +26,28 @@ object BoardSolverEngine {
         rawRack: String,
         trie: WordTrie,
         mode: GameMode,
-        maxResults: Int = 15
+        maxResults: Int = 40
     ): List<MoveResult> {
         val rackCounts = IntArray(26)
         var blanks = 0
         var totalRack = 0
+        val normalizedRackBuilder = StringBuilder()
         for (ch in rawRack.uppercase()) {
             when {
                 ch in 'A'..'Z' && totalRack < 10 -> {
                     rackCounts[ch - 'A']++
+                    normalizedRackBuilder.append(ch)
                     totalRack++
                 }
                 (ch == '?' || ch == '*') && blanks < 3 -> {
                     blanks++
+                    normalizedRackBuilder.append('?')
                     totalRack++
                 }
             }
         }
         if (totalRack == 0) return emptyList()
+        val normalizedRack = normalizedRackBuilder.toString()
 
         val boardHasTiles = board.any { row -> row.any { !it.isEmpty } }
         val results = mutableListOf<MoveResult>()
@@ -79,13 +82,49 @@ object BoardSolverEngine {
             seenKeys = seenKeys
         )
 
-        return results
+        // Enrich top candidates (keep top by score + top by equity) with rack leave & hooks
+        val enriched = results.map { move ->
+            val remaining = normalizedRack.toMutableList()
+            for (tile in move.tilesUsed) {
+                val target = if (tile.isBlank) '?' else tile.letter
+                val idx = remaining.indexOf(target)
+                if (idx >= 0) remaining.removeAt(idx)
+            }
+            val leaveStr = remaining.joinToString("")
+            val leaveVal = com.example.data.TileBagTracker.evaluateRackLeave(leaveStr, mode)
+            val equity = kotlin.math.round((move.score + leaveVal) * 10.0) / 10.0
+            move.copy(
+                rackLeave = leaveStr,
+                leaveScore = leaveVal,
+                equityScore = equity
+            )
+        }
+
+        // Keep union of top by score, top by equity, and top by length (so every filter shines!)
+        val topByScore = enriched.sortedWith(
+            compareByDescending<MoveResult> { it.score }
+                .thenByDescending { it.equityScore }
+                .thenByDescending { it.word.length }
+        ).take(maxResults)
+        val topByEquity = enriched.sortedWith(
+            compareByDescending<MoveResult> { it.equityScore }
+                .thenByDescending { it.score }
+        ).take(maxResults / 2)
+        val topBingos = enriched.filter { it.isBingo }.sortedByDescending { it.score }.take(12)
+
+        val combined = LinkedHashMap<String, MoveResult>()
+        for (m in topByScore + topByEquity + topBingos) {
+            val key = "${m.direction.name}:${m.row}:${m.col}:${m.word}"
+            combined.putIfAbsent(key, m)
+        }
+
+        return combined.values
+            .map { move -> move.copy(hooks = trie.findHooks(move.word)) }
             .sortedWith(
                 compareByDescending<MoveResult> { it.score }
-                    .thenByDescending { it.word.length }
+                    .thenByDescending { it.equityScore }
                     .thenBy { it.word }
             )
-            .take(maxResults)
     }
 
     private fun searchDirection(
@@ -127,13 +166,14 @@ object BoardSolverEngine {
                         startCol--
                     }
                     val prefixSb = StringBuilder()
-                    var node: TrieNode? = trie.root
+                    var node = trie.root
                     for (c in startCol until anchorCol) {
                         val ch = board[row][c].letter ?: break
                         prefixSb.append(ch)
-                        node = node?.children?.get(ch - 'A') ?: break
+                        node = trie.childAt(node, ch - 'A')
+                        if (node == WordTrie.NONE) break
                     }
-                    if (node != null) {
+                    if (node != WordTrie.NONE) {
                         val usedTiles = mutableListOf<PlacedTile>()
                         extendRight(
                             row = row,
@@ -192,7 +232,7 @@ object BoardSolverEngine {
         row: Int,
         anchorCol: Int,
         partialWord: StringBuilder,
-        node: TrieNode,
+        node: Int,
         limit: Int,
         rackCounts: IntArray,
         remainingBlanks: Int,
@@ -231,33 +271,36 @@ object BoardSolverEngine {
         val nextCol = anchorCol - partialWord.length - 1
         if (nextCol < 0) return
 
-        for (i in 0 until 26) {
-            val child = node.children[i] ?: continue
-            if ((crossChecks[row][nextCol] and (1 shl i)) == 0) continue
-            val ch = 'A' + i
-            if (rackCounts[i] > 0) {
-                rackCounts[i]--
-                partialWord.append(ch)
-                usedTiles.add(PlacedTile(row, nextCol, ch, isBlank = false))
-                leftPart(
-                    row, anchorCol, partialWord, child, limit - 1,
-                    rackCounts, remainingBlanks, usedTiles,
-                    board, bonusGrid, crossChecks, trie, mode, direction, out, seenKeys
-                )
-                usedTiles.removeAt(usedTiles.lastIndex)
-                partialWord.setLength(partialWord.length - 1)
-                rackCounts[i]++
-            } else if (remainingBlanks > 0) {
-                partialWord.append(ch)
-                usedTiles.add(PlacedTile(row, nextCol, ch, isBlank = true))
-                leftPart(
-                    row, anchorCol, partialWord, child, limit - 1,
-                    rackCounts, remainingBlanks - 1, usedTiles,
-                    board, bonusGrid, crossChecks, trie, mode, direction, out, seenKeys
-                )
-                usedTiles.removeAt(usedTiles.lastIndex)
-                partialWord.setLength(partialWord.length - 1)
+        var child = trie.firstChildOf(node)
+        while (child != WordTrie.NONE) {
+            val i = trie.labelIndexOf(child)
+            if ((crossChecks[row][nextCol] and (1 shl i)) != 0) {
+                val ch = 'A' + i
+                if (rackCounts[i] > 0) {
+                    rackCounts[i]--
+                    partialWord.append(ch)
+                    usedTiles.add(PlacedTile(row, nextCol, ch, isBlank = false))
+                    leftPart(
+                        row, anchorCol, partialWord, child, limit - 1,
+                        rackCounts, remainingBlanks, usedTiles,
+                        board, bonusGrid, crossChecks, trie, mode, direction, out, seenKeys
+                    )
+                    usedTiles.removeAt(usedTiles.lastIndex)
+                    partialWord.setLength(partialWord.length - 1)
+                    rackCounts[i]++
+                } else if (remainingBlanks > 0) {
+                    partialWord.append(ch)
+                    usedTiles.add(PlacedTile(row, nextCol, ch, isBlank = true))
+                    leftPart(
+                        row, anchorCol, partialWord, child, limit - 1,
+                        rackCounts, remainingBlanks - 1, usedTiles,
+                        board, bonusGrid, crossChecks, trie, mode, direction, out, seenKeys
+                    )
+                    usedTiles.removeAt(usedTiles.lastIndex)
+                    partialWord.setLength(partialWord.length - 1)
+                }
             }
+            child = trie.nextSiblingOf(child)
         }
     }
 
@@ -266,7 +309,7 @@ object BoardSolverEngine {
         startCol: Int,
         col: Int,
         partialWord: StringBuilder,
-        node: TrieNode,
+        node: Int,
         rackCounts: IntArray,
         remainingBlanks: Int,
         usedTiles: MutableList<PlacedTile>,
@@ -282,7 +325,7 @@ object BoardSolverEngine {
     ) {
         if (col >= SIZE || board[row][col].isEmpty) {
             // Valid word ends here if we've passed the anchor and placed at least one tile
-            if (node.isWord && col > anchorCol && usedTiles.isNotEmpty() && partialWord.length >= 2) {
+            if (trie.isWordAt(node) && col > anchorCol && usedTiles.isNotEmpty() && partialWord.length >= 2) {
                 // Ensure there is no existing tile immediately following
                 val hasRightContinuation = col < SIZE && !board[row][col].isEmpty
                 if (!hasRightContinuation) {
@@ -303,37 +346,41 @@ object BoardSolverEngine {
 
             if (col >= SIZE) return
 
-            for (i in 0 until 26) {
-                val child = node.children[i] ?: continue
-                if ((crossChecks[row][col] and (1 shl i)) == 0) continue
-                val ch = 'A' + i
-                if (rackCounts[i] > 0) {
-                    rackCounts[i]--
-                    partialWord.append(ch)
-                    usedTiles.add(PlacedTile(row, col, ch, isBlank = false))
-                    extendRight(
-                        row, startCol, col + 1, partialWord, child,
-                        rackCounts, remainingBlanks, usedTiles,
-                        board, bonusGrid, crossChecks, trie, mode, direction, anchorCol, out, seenKeys
-                    )
-                    usedTiles.removeAt(usedTiles.lastIndex)
-                    partialWord.setLength(partialWord.length - 1)
-                    rackCounts[i]++
-                } else if (remainingBlanks > 0) {
-                    partialWord.append(ch)
-                    usedTiles.add(PlacedTile(row, col, ch, isBlank = true))
-                    extendRight(
-                        row, startCol, col + 1, partialWord, child,
-                        rackCounts, remainingBlanks - 1, usedTiles,
-                        board, bonusGrid, crossChecks, trie, mode, direction, anchorCol, out, seenKeys
-                    )
-                    usedTiles.removeAt(usedTiles.lastIndex)
-                    partialWord.setLength(partialWord.length - 1)
+            var child = trie.firstChildOf(node)
+            while (child != WordTrie.NONE) {
+                val i = trie.labelIndexOf(child)
+                if ((crossChecks[row][col] and (1 shl i)) != 0) {
+                    val ch = 'A' + i
+                    if (rackCounts[i] > 0) {
+                        rackCounts[i]--
+                        partialWord.append(ch)
+                        usedTiles.add(PlacedTile(row, col, ch, isBlank = false))
+                        extendRight(
+                            row, startCol, col + 1, partialWord, child,
+                            rackCounts, remainingBlanks, usedTiles,
+                            board, bonusGrid, crossChecks, trie, mode, direction, anchorCol, out, seenKeys
+                        )
+                        usedTiles.removeAt(usedTiles.lastIndex)
+                        partialWord.setLength(partialWord.length - 1)
+                        rackCounts[i]++
+                    } else if (remainingBlanks > 0) {
+                        partialWord.append(ch)
+                        usedTiles.add(PlacedTile(row, col, ch, isBlank = true))
+                        extendRight(
+                            row, startCol, col + 1, partialWord, child,
+                            rackCounts, remainingBlanks - 1, usedTiles,
+                            board, bonusGrid, crossChecks, trie, mode, direction, anchorCol, out, seenKeys
+                        )
+                        usedTiles.removeAt(usedTiles.lastIndex)
+                        partialWord.setLength(partialWord.length - 1)
+                    }
                 }
+                child = trie.nextSiblingOf(child)
             }
         } else {
             val existing = board[row][col].letter ?: return
-            val child = node.children[existing - 'A'] ?: return
+            val child = trie.childAt(node, existing - 'A')
+            if (child == WordTrie.NONE) return
             partialWord.append(existing)
             extendRight(
                 row, startCol, col + 1, partialWord, child,
@@ -381,20 +428,32 @@ object BoardSolverEngine {
             }
         }
 
-        var totalScore = ScoringEngine.scoreBoardWord(mainTiles, mainBonuses, mainIsNew, mode)
+        val mainWordScore = ScoringEngine.scoreBoardWord(mainTiles, mainBonuses, mainIsNew, mode)
+        var totalScore = mainWordScore
         val crossWords = mutableListOf<String>()
+        val crossWordScores = mutableListOf<Pair<String, Int>>()
+        val bonusHits = linkedSetOf<String>()
+
+        for (i in mainBonuses.indices) {
+            if (mainIsNew[i] && mainBonuses[i] != BonusType.NONE) {
+                val b = mainBonuses[i]
+                bonusHits.add(if (b == BonusType.STAR) "DW★" else b.label)
+            }
+        }
 
         for (tile in usedTilesLocal) {
             val cross = scoreCrossWord(board, bonusGrid, tile, mode)
             if (cross != null) {
                 crossWords.add(cross.first)
+                crossWordScores.add(cross)
                 totalScore += cross.second
             }
         }
 
         val isBingo = usedTilesLocal.size >= 7
+        val bingoApplied = if (isBingo) mode.bingoBonus else 0
         if (isBingo) {
-            totalScore += mode.bingoBonus
+            totalScore += bingoApplied
         }
 
         val mappedTiles = usedTilesLocal.map { t ->
@@ -411,7 +470,11 @@ object BoardSolverEngine {
                 score = totalScore,
                 tilesUsed = mappedTiles,
                 crossWords = crossWords,
-                isBingo = isBingo
+                isBingo = isBingo,
+                mainWordScore = mainWordScore,
+                crossWordScores = crossWordScores,
+                bonusHits = bonusHits.toList(),
+                bingoBonusApplied = bingoApplied
             )
         )
     }

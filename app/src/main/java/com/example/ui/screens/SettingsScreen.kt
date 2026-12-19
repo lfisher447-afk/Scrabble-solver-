@@ -391,6 +391,24 @@ fun SettingsScreen(viewModel: TileFinderViewModel) {
                     }
                 }
 
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = ext.validGreenContainer.copy(alpha = 0.7f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Bundled SQLite DB: %,d definitions · %,d origins · %,d frequency ranks".format(
+                            dictStats.definitionCount,
+                            dictStats.etymologyCount,
+                            dictStats.frequencyCount
+                        ),
+                        fontFamily = JetBrainsMonoFontFamily,
+                        fontSize = 11.sp,
+                        color = ext.validGreen,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+
                 DictionarySlotRow(
                     slot = DictionarySlot.TWL,
                     wordCount = dictStats.twlCount,

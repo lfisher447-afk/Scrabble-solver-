@@ -1,6 +1,6 @@
 {
   "name": "TileFinder",
-  "description": "Offline Scrabble and Words With Friends solver with Trie-based unscrambler, interactive 15x15 board solver, ML Kit screenshot OCR, multi-dictionary checker, and daily puzzle solvers.",
+  "description": "Unified single-tab Scrabble GO, Scrabble, and Words With Friends screenshot solver with bundled TWL/SOWPODS lexicons, 110K offline definitions, front/back hooks, Smart Equity leave scoring, and unseen tile bag tracker.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -74,7 +74,7 @@ fun GameModeSegmentedBar(
             ) {
                 Text(
                     text = when (mode) {
-                        GameMode.SCRABBLE_US -> "Scrabble US"
+                        GameMode.SCRABBLE_US -> "Scrabble GO"
                         GameMode.SCRABBLE_UK -> "SOWPODS"
                         GameMode.WWF -> "WWF"
                     },

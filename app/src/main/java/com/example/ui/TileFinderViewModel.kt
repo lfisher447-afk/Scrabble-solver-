@@ -16,9 +16,13 @@ import com.example.data.DictionaryStats
 import com.example.data.GameMode
 import com.example.data.LetterStatus
 import com.example.data.MoveResult
+import com.example.data.MoveSortMode
+import com.example.data.OfflineDefinition
 import com.example.data.PreferencesRepository
 import com.example.data.SortMode
 import com.example.data.SpellingBeeWord
+import com.example.data.TileBagSnapshot
+import com.example.data.TileBagTracker
 import com.example.data.UnscrambleFilter
 import com.example.data.UnscrambleResult
 import com.example.data.UpdateCheckState
@@ -46,6 +50,19 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+data class MoveInspectionState(
+    val move: MoveResult,
+    val definition: OfflineDefinition? = null,
+    val frequencyRank: Int? = null,
+    val isLoadingDefinition: Boolean = true
+)
+
+data class UndoSnapshot(
+    val tiles: Array<Array<BoardCell>>,
+    val rack: String,
+    val label: String
+)
+
 data class BoardUiState(
     val tiles: Array<Array<BoardCell>> = BoardLayout.emptyTileGrid(),
     val bonusGrid: Array<Array<BonusType>> = BoardLayout.cloneBonusGrid(BoardLayout.getStandardBoard(GameMode.SCRABBLE_US)),
@@ -55,13 +72,39 @@ data class BoardUiState(
     val isEditingBonuses: Boolean = false,
     val selectedBonusBrush: BonusType = BonusType.TW,
     val topMoves: List<MoveResult> = emptyList(),
+    val moveSortMode: MoveSortMode = MoveSortMode.SCORE,
     val selectedMove: MoveResult? = null,
     val isSolving: Boolean = false,
     val isScanningOcr: Boolean = false,
     val ocrMessage: String? = null,
-    val autoSuggest: Boolean = true
+    val lastScanConfidence: Int? = null,
+    val autoSuggest: Boolean = true,
+    val canUndo: Boolean = false
 ) {
     val tileCount: Int get() = tiles.sumOf { row -> row.count { !it.isEmpty } }
+
+    val sortedMoves: List<MoveResult>
+        get() = when (moveSortMode) {
+            MoveSortMode.SCORE -> topMoves.sortedWith(
+                compareByDescending<MoveResult> { it.score }
+                    .thenByDescending { it.equityScore }
+                    .thenBy { it.word }
+            )
+            MoveSortMode.EQUITY -> topMoves.sortedWith(
+                compareByDescending<MoveResult> { it.equityScore }
+                    .thenByDescending { it.score }
+                    .thenBy { it.word }
+            )
+            MoveSortMode.BINGO -> topMoves.filter { it.isBingo }.sortedByDescending { it.score }
+            MoveSortMode.LENGTH -> topMoves.sortedWith(
+                compareByDescending<MoveResult> { it.word.length }
+                    .thenByDescending { it.score }
+            )
+            MoveSortMode.HOOKS -> topMoves.sortedWith(
+                compareByDescending<MoveResult> { it.hooks.totalCount }
+                    .thenByDescending { it.score }
+            )
+        }
 }
 
 data class PuzzlesUiState(
@@ -134,6 +177,16 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
     private val _boardState = MutableStateFlow(BoardUiState())
     val boardState: StateFlow<BoardUiState> = _boardState.asStateFlow()
 
+    // --- Tile Bag Tracker ---
+    private val _tileBag = MutableStateFlow(
+        TileBagTracker.computeSnapshot(BoardLayout.emptyTileGrid(), "", GameMode.SCRABBLE_US)
+    )
+    val tileBag: StateFlow<TileBagSnapshot> = _tileBag.asStateFlow()
+
+    // --- Move Inspection Sheet ---
+    private val _inspectedMove = MutableStateFlow<MoveInspectionState?>(null)
+    val inspectedMove: StateFlow<MoveInspectionState?> = _inspectedMove.asStateFlow()
+
     // --- Word Check ---
     private val _wordCheckInput = MutableStateFlow("")
     val wordCheckInput: StateFlow<String> = _wordCheckInput.asStateFlow()
@@ -145,8 +198,11 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
     private val _puzzlesState = MutableStateFlow(PuzzlesUiState())
     val puzzlesState: StateFlow<PuzzlesUiState> = _puzzlesState.asStateFlow()
 
+    private val undoStack = ArrayDeque<UndoSnapshot>()
     private var unscrambleJob: Job? = null
     private var boardSolveJob: Job? = null
+    private var wordDefinitionJob: Job? = null
+    private var moveDefinitionJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -159,6 +215,7 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
                             version = it.version + 1
                         )
                     }
+                    refreshTileBag()
                 }
             }
         }
@@ -168,7 +225,24 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
             refreshSpellingBee()
             if (_rackInput.value.isNotEmpty()) runUnscramble()
             if (_wordCheckInput.value.isNotEmpty()) updateWordCheck(_wordCheckInput.value)
+            if (_boardState.value.rack.isNotEmpty()) solveBoard(debounced = false)
+            // Warm up bundled compressed SQLite definitions asynchronously
+            dictionaryRepo.warmOfflineDefinitions()
         }
+    }
+
+    private fun refreshTileBag() {
+        val state = _boardState.value
+        _tileBag.value = TileBagTracker.computeSnapshot(state.tiles, state.rack, _gameMode.value)
+    }
+
+    private fun pushUndo(label: String) {
+        val state = _boardState.value
+        val copy = Array(BoardLayout.SIZE) { r ->
+            Array(BoardLayout.SIZE) { c -> state.tiles[r][c] }
+        }
+        if (undoStack.size >= 15) undoStack.removeFirst()
+        undoStack.addLast(UndoSnapshot(copy, state.rack, label))
     }
 
     fun emitMessage(msg: String) {
@@ -222,7 +296,9 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
                 selectedMove = null
             )
         }
+        refreshTileBag()
         runUnscramble()
+        if (_wordCheckInput.value.length >= 2) updateWordCheck(_wordCheckInput.value)
         if (_boardState.value.autoSuggest && _boardState.value.rack.isNotBlank()) {
             solveBoard(debounced = true)
         }
@@ -333,6 +409,7 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun setBoardCellTile(row: Int, col: Int, letter: Char?, isBlank: Boolean = false) {
+        pushUndo("Edit cell")
         _boardState.update { state ->
             val next = Array(BoardLayout.SIZE) { r ->
                 Array(BoardLayout.SIZE) { c -> state.tiles[r][c] }
@@ -341,9 +418,11 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
             state.copy(
                 tiles = next,
                 version = state.version + 1,
-                selectedMove = null
+                selectedMove = null,
+                canUndo = undoStack.isNotEmpty()
             )
         }
+        refreshTileBag()
         if (_boardState.value.autoSuggest && _boardState.value.rack.isNotBlank()) {
             solveBoard(debounced = true)
         }
@@ -373,6 +452,10 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
         _boardState.update { it.copy(autoSuggest = !it.autoSuggest) }
     }
 
+    fun setMoveSortMode(sortMode: MoveSortMode) {
+        _boardState.update { it.copy(moveSortMode = sortMode) }
+    }
+
     fun updateBoardRack(raw: String) {
         val cleaned = buildString {
             var wilds = 0
@@ -392,6 +475,7 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
         _boardState.update { it.copy(rack = cleaned, selectedMove = null) }
+        refreshTileBag()
         if (_boardState.value.autoSuggest && cleaned.isNotEmpty()) {
             solveBoard(debounced = true)
         } else if (cleaned.isEmpty()) {
@@ -399,16 +483,59 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun appendBoardWildcard() {
+        val cur = _boardState.value.rack
+        if (cur.length >= 7) {
+            emitMessage("Rack already has 7 tiles")
+            return
+        }
+        if (cur.count { it == '?' || it == '*' } >= 2) {
+            emitMessage("Maximum 2 blank tiles per rack")
+            return
+        }
+        updateBoardRack("$cur?")
+    }
+
+    fun shuffleBoardRack() {
+        val cur = _boardState.value.rack
+        if (cur.length <= 1) return
+        val shuffled = cur.toList().shuffled().joinToString("")
+        _boardState.update { it.copy(rack = shuffled) }
+    }
+
     fun clearBoard() {
+        if (_boardState.value.tileCount > 0 || _boardState.value.rack.isNotEmpty()) {
+            pushUndo("Clear board")
+        }
         _boardState.update {
             it.copy(
                 tiles = BoardLayout.emptyTileGrid(),
                 version = it.version + 1,
                 topMoves = emptyList(),
                 selectedMove = null,
-                ocrMessage = null
+                ocrMessage = null,
+                lastScanConfidence = null,
+                canUndo = undoStack.isNotEmpty()
             )
         }
+        refreshTileBag()
+    }
+
+    fun undoLastChange() {
+        val snap = undoStack.removeLastOrNull() ?: return
+        _boardState.update {
+            it.copy(
+                tiles = snap.tiles,
+                rack = snap.rack,
+                version = it.version + 1,
+                selectedMove = null,
+                topMoves = emptyList(),
+                canUndo = undoStack.isNotEmpty()
+            )
+        }
+        refreshTileBag()
+        if (snap.rack.isNotBlank()) solveBoard(debounced = false)
+        emitMessage("Undid: ${snap.label}")
     }
 
     fun selectMovePreview(move: MoveResult?) {
@@ -417,8 +544,32 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun applySelectedMoveToBoard() {
-        val move = _boardState.value.selectedMove ?: return
+    fun inspectMove(move: MoveResult) {
+        _boardState.update { it.copy(selectedMove = move) }
+        moveDefinitionJob?.cancel()
+        _inspectedMove.value = MoveInspectionState(move = move, isLoadingDefinition = true)
+        moveDefinitionJob = viewModelScope.launch {
+            val def = dictionaryRepo.lookupDefinition(move.word)
+            val freq = dictionaryRepo.getFrequencyRank(move.word)
+            _inspectedMove.update { current ->
+                if (current?.move == move) {
+                    current.copy(
+                        definition = def,
+                        frequencyRank = freq,
+                        isLoadingDefinition = false
+                    )
+                } else current
+            }
+        }
+    }
+
+    fun dismissMoveInspection() {
+        moveDefinitionJob?.cancel()
+        _inspectedMove.value = null
+    }
+
+    fun applyMoveToBoard(move: MoveResult) {
+        pushUndo("Play ${move.word}")
         _boardState.update { state ->
             val next = Array(BoardLayout.SIZE) { r ->
                 Array(BoardLayout.SIZE) { c -> state.tiles[r][c] }
@@ -426,7 +577,6 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
             for (tile in move.tilesUsed) {
                 next[tile.row][tile.col] = BoardCell(tile.letter, tile.isBlank)
             }
-            // Remove used tiles from rack
             val remainingRack = state.rack.toMutableList()
             for (tile in move.tilesUsed) {
                 val targetChar = if (tile.isBlank) '?' else tile.letter
@@ -438,31 +588,38 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
                 version = state.version + 1,
                 rack = remainingRack.joinToString(""),
                 topMoves = emptyList(),
-                selectedMove = null
+                selectedMove = null,
+                canUndo = undoStack.isNotEmpty()
             )
         }
+        _inspectedMove.value = null
+        refreshTileBag()
         emitMessage("Played ${move.word} for ${move.score} pts")
     }
 
+    fun applySelectedMoveToBoard() {
+        val move = _boardState.value.selectedMove ?: return
+        applyMoveToBoard(move)
+    }
+
     fun loadExamplePosition() {
+        pushUndo("Load demo")
         val sample = BoardLayout.emptyTileGrid()
-        val startWord = "BOARD"
-        startWord.forEachIndexed { i, ch ->
-            sample[7][5 + i] = BoardCell(ch)
-        }
-        val downWord = "PLAY"
-        downWord.forEachIndexed { i, ch ->
-            sample[4 + i][5] = BoardCell(ch)
-        }
+        "BOARD".forEachIndexed { i, ch -> sample[7][5 + i] = BoardCell(ch) }
+        "PLAY".forEachIndexed { i, ch -> sample[4 + i][5] = BoardCell(ch) }
+        "QUIZ".forEachIndexed { i, ch -> sample[7 + i][9] = BoardCell(ch) }
         _boardState.update {
             it.copy(
                 tiles = sample,
                 version = it.version + 1,
                 rack = "SERTIA?",
                 selectedMove = null,
-                ocrMessage = "Loaded demo position. Tap any move below to preview on the board."
+                ocrMessage = "Demo loaded · Tap any move to preview, or ⓘ for definitions & hooks.",
+                lastScanConfidence = null,
+                canUndo = undoStack.isNotEmpty()
             )
         }
+        refreshTileBag()
         solveBoard(debounced = false)
     }
 
@@ -476,7 +633,7 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
         val mode = _gameMode.value
         boardSolveJob = viewModelScope.launch {
             _boardState.update { it.copy(isSolving = true) }
-            if (debounced) delay(160)
+            if (debounced) delay(120)
             val moves = withContext(Dispatchers.Default) {
                 BoardSolverEngine.findBestMoves(
                     board = snapshot.tiles,
@@ -484,13 +641,20 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
                     rawRack = snapshot.rack,
                     trie = dictionaryRepo.getTrie(mode),
                     mode = mode,
-                    maxResults = 15
+                    maxResults = 40
                 )
             }
-            _boardState.update {
-                it.copy(
+            _boardState.update { state ->
+                val displayed = when (state.moveSortMode) {
+                    MoveSortMode.SCORE -> moves.firstOrNull()
+                    MoveSortMode.EQUITY -> moves.maxByOrNull { it.equityScore }
+                    MoveSortMode.BINGO -> moves.firstOrNull { it.isBingo } ?: moves.firstOrNull()
+                    MoveSortMode.LENGTH -> moves.maxByOrNull { it.word.length }
+                    MoveSortMode.HOOKS -> moves.maxByOrNull { it.hooks.totalCount }
+                }
+                state.copy(
                     topMoves = moves,
-                    selectedMove = moves.firstOrNull(),
+                    selectedMove = displayed,
                     isSolving = false
                 )
             }
@@ -499,32 +663,54 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
 
     fun importBoardScreenshot(uri: Uri) {
         viewModelScope.launch {
-            _boardState.update { it.copy(isScanningOcr = true, ocrMessage = "Scanning screenshot with ML Kit…") }
+            _boardState.update {
+                it.copy(
+                    isScanningOcr = true,
+                    ocrMessage = "Scanning board & rack with on-device ML Kit…",
+                    lastScanConfidence = null
+                )
+            }
             val result = OcrBoardScanner.scanBoardScreenshot(getApplication(), uri)
             result.onSuccess { scan ->
+                val modeChanged = scan.detectedMode != null && scan.detectedMode != _gameMode.value &&
+                    (scan.detectedMode == GameMode.WWF || _gameMode.value == GameMode.WWF)
+                if (modeChanged && scan.detectedMode != null) {
+                    _gameMode.value = scan.detectedMode
+                }
+                if (scan.tilesDetected > 0 || scan.detectedRack.isNotEmpty()) {
+                    pushUndo("Screenshot import")
+                }
                 _boardState.update { state ->
+                    val nextBonus = if (modeChanged && scan.detectedMode != null) {
+                        BoardLayout.cloneBonusGrid(BoardLayout.getStandardBoard(scan.detectedMode))
+                    } else state.bonusGrid
                     state.copy(
                         tiles = if (scan.tilesDetected > 0) scan.board else state.tiles,
+                        bonusGrid = nextBonus,
                         version = state.version + 1,
                         rack = if (scan.detectedRack.isNotEmpty()) scan.detectedRack else state.rack,
                         isScanningOcr = false,
                         ocrMessage = scan.statusMessage,
-                        selectedMove = null
+                        lastScanConfidence = scan.confidencePercent,
+                        selectedMove = null,
+                        canUndo = undoStack.isNotEmpty()
                     )
                 }
-                if (scan.tilesDetected > 0 && _boardState.value.rack.isNotBlank()) {
+                refreshTileBag()
+                if (_boardState.value.rack.isNotBlank()) {
                     solveBoard(debounced = false)
                 }
                 emitMessage(
                     if (scan.tilesDetected > 0 || scan.detectedRack.isNotEmpty()) {
-                        "Imported ${scan.tilesDetected} tiles" +
+                        "Scanned ${scan.tilesDetected} tiles" +
                             if (scan.detectedRack.isNotEmpty()) " & rack ${scan.detectedRack}" else ""
-                    } else "No tiles recognized—try cropping closer"
+                    } else "No tiles recognized — try a clearer screenshot"
                 )
             }.onFailure { err ->
                 _boardState.update {
                     it.copy(
                         isScanningOcr = false,
+                        lastScanConfidence = null,
                         ocrMessage = "Scan error: ${err.localizedMessage ?: "Unknown error"}"
                     )
                 }
@@ -582,10 +768,23 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
     fun updateWordCheck(raw: String) {
         val clean = raw.uppercase().filter { it in 'A'..'Z' }.take(15)
         _wordCheckInput.value = clean
-        _wordCheckResult.value = if (clean.length >= 2) {
-            dictionaryRepo.checkWord(clean)
-        } else {
-            null
+        wordDefinitionJob?.cancel()
+        if (clean.length < 2) {
+            _wordCheckResult.value = null
+            return
+        }
+        val baseResult = dictionaryRepo.checkWord(clean, _gameMode.value)
+        _wordCheckResult.value = baseResult
+        wordDefinitionJob = viewModelScope.launch {
+            val extra = dictionaryRepo.lookupDefinition(clean) ?: return@launch
+            if (_wordCheckInput.value == clean) {
+                _wordCheckResult.update { current ->
+                    current?.takeIf { it.word == clean }?.copy(
+                        definition = extra.definition,
+                        origin = extra.origin
+                    )
+                }
+            }
         }
     }
 

@@ -27,7 +27,9 @@ data class OcrScanResult(
     val detectedRack: String,
     val blankTilesFound: Int,
     val tilesDetected: Int,
-    val statusMessage: String
+    val statusMessage: String,
+    val detectedMode: com.example.data.GameMode? = null,
+    val confidencePercent: Int = 0
 )
 
 data class RackScanResult(
@@ -56,7 +58,8 @@ object OcrBoardScanner {
         "PLAY", "PASS", "SWAP", "SHUFFLE", "RECALL",
         "MORE", "MENU", "CHAT", "HINT", "SCORE", "YOUR",
         "TURN", "TILE", "TILES", "LEFT", "WORD", "WORDS",
-        "GAME", "OVER", "HELP", "SHOP", "SKIP", "SUBMIT"
+        "GAME", "OVER", "HELP", "SHOP", "SKIP", "SUBMIT",
+        "RESIGN", "BOOST", "CHEST", "REWARD", "VS", "GO"
     )
 
     suspend fun scanBoardScreenshot(context: Context, uri: Uri): Result<OcrScanResult> =
@@ -66,6 +69,7 @@ object OcrBoardScanner {
                     ?: return@withContext Result.failure(IllegalArgumentException("Could not decode image"))
 
                 val boardBounds = detectBoardBounds(bitmap)
+                val detectedMode = detectGameModeFromBoard(bitmap, boardBounds)
                 val visionText = runMlKitOcr(bitmap)
 
                 val grid = BoardLayout.emptyTileGrid()
@@ -104,8 +108,8 @@ object OcrBoardScanner {
                 }
 
                 // Use dedicated 7-tile rack band detector below the board
-                val rackRegionTop = (boardBounds.bottom).coerceIn(0, (bitmap.height * 0.90f).toInt())
-                val rackRegionBottom = (bitmap.height * 0.95f).toInt()
+                val rackRegionTop = (boardBounds.bottom).coerceIn(0, (bitmap.height * 0.88f).toInt())
+                val rackRegionBottom = (bitmap.height * 0.96f).toInt()
                 val rackResult = extractSevenTileRack(
                     bitmap = bitmap,
                     visionText = visionText,
@@ -113,19 +117,28 @@ object OcrBoardScanner {
                     searchBottom = rackRegionBottom
                 )
 
+                val modeHint = when (detectedMode) {
+                    com.example.data.GameMode.WWF -> "WWF board detected"
+                    com.example.data.GameMode.SCRABBLE_US -> "Scrabble GO board detected"
+                    else -> "Board scanned"
+                }
+
+                val confidence = buildConfidencePercent(detectedCount, rackResult.rack.length)
+
                 val msg = buildString {
+                    append(modeHint)
                     if (detectedCount > 0) {
-                        append("Detected $detectedCount board tiles")
+                        append(" · $detectedCount tiles")
                     } else {
-                        append("No board tiles recognized")
+                        append(" · 0 board tiles")
                     }
                     if (rackResult.rack.isNotEmpty()) {
-                        append(" & ${rackResult.rack.length}-tile rack \"${rackResult.rack}\"")
+                        append(" · Rack \"${rackResult.rack}\"")
                         if (rackResult.blankCount > 0) {
                             append(" (${rackResult.blankCount} blank)")
                         }
                     }
-                    append(". Tap any tile to adjust.")
+                    append(" · Tap any square to tweak.")
                 }
 
                 Result.success(
@@ -134,13 +147,73 @@ object OcrBoardScanner {
                         detectedRack = rackResult.rack,
                         blankTilesFound = rackResult.blankCount,
                         tilesDetected = detectedCount,
-                        statusMessage = msg
+                        statusMessage = msg,
+                        detectedMode = detectedMode,
+                        confidencePercent = confidence
                     )
                 )
             } catch (e: Exception) {
                 Result.failure(e)
             }
         }
+
+    private fun buildConfidencePercent(boardTiles: Int, rackTiles: Int): Int {
+        val boardScore = (boardTiles.coerceAtMost(25) * 2)
+        val rackScore = when {
+            rackTiles == 7 -> 48
+            rackTiles >= 5 -> 36
+            rackTiles >= 3 -> 24
+            rackTiles >= 1 -> 12
+            else -> 0
+        }
+        return (boardScore + rackScore).coerceIn(10, 98)
+    }
+
+    /**
+     * Heuristic game detector: Words With Friends places strong orange/green bonus squares at
+     * (0,3)/(3,0) and (3,3)/(5,5), while Scrabble GO / Classic places red TW on corners (0,0)
+     * and blue/teal TL/DL along the outer rim.
+     */
+    private fun detectGameModeFromBoard(bitmap: Bitmap, bounds: Rect): com.example.data.GameMode? {
+        return try {
+            val cw = bounds.width().toFloat() / SIZE
+            val ch = bounds.height().toFloat() / SIZE
+            var scrabbleScore = 0
+            var wwfScore = 0
+
+            val cornerPairs = listOf(0 to 0, 0 to 14, 14 to 0, 14 to 14)
+            for ((r, c) in cornerPairs) {
+                val px = (bounds.left + (c + 0.5f) * cw).toInt().coerceIn(0, bitmap.width - 1)
+                val py = (bounds.top + (r + 0.5f) * ch).toInt().coerceIn(0, bitmap.height - 1)
+                val color = bitmap.getPixel(px, py)
+                val red = Color.red(color)
+                val green = Color.green(color)
+                val blue = Color.blue(color)
+                if (red > green + 40 && red > blue + 35) scrabbleScore += 2
+                else if (green > red + 25 && green > blue + 15) wwfScore += 1
+            }
+
+            val wwfTwPairs = listOf(0 to 3, 3 to 0, 0 to 11, 11 to 0)
+            for ((r, c) in wwfTwPairs) {
+                val px = (bounds.left + (c + 0.5f) * cw).toInt().coerceIn(0, bitmap.width - 1)
+                val py = (bounds.top + (r + 0.5f) * ch).toInt().coerceIn(0, bitmap.height - 1)
+                val color = bitmap.getPixel(px, py)
+                val red = Color.red(color)
+                val green = Color.green(color)
+                val blue = Color.blue(color)
+                if (red > green + 25 && green > blue + 25) wwfScore += 2 // Orange TW
+                else if (blue > red + 25) scrabbleScore += 2 // Light-blue DL
+            }
+
+            when {
+                wwfScore > scrabbleScore + 2 -> com.example.data.GameMode.WWF
+                scrabbleScore >= 2 -> com.example.data.GameMode.SCRABBLE_US
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     /**
      * Dedicated 7-tile rack screenshot detector. Works on both full portrait game screenshots

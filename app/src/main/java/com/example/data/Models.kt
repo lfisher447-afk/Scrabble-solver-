@@ -1,9 +1,9 @@
 package com.example.data
 
-enum class GameMode(val label: String, val shortLabel: String, val bingoBonus: Int) {
-    SCRABBLE_US("Scrabble (TWL)", "TWL", 50),
-    SCRABBLE_UK("Scrabble (SOWPODS)", "CSW", 50),
-    WWF("Words With Friends", "WWF", 35)
+enum class GameMode(val label: String, val shortLabel: String, val bingoBonus: Int, val totalTiles: Int) {
+    SCRABBLE_US("Scrabble GO (TWL)", "TWL", 50, 100),
+    SCRABBLE_UK("SOWPODS (CSW)", "CSW", 50, 100),
+    WWF("Words With Friends", "WWF", 35, 104)
 }
 
 enum class DictionarySlot(val displayName: String, val fileName: String) {
@@ -32,6 +32,14 @@ enum class SortMode(val label: String) {
     ALPHABETICAL("A–Z")
 }
 
+enum class MoveSortMode(val label: String) {
+    SCORE("Top Score"),
+    EQUITY("Smart Equity"),
+    BINGO("Bingos"),
+    LENGTH("Longest"),
+    HOOKS("Most Hooks")
+}
+
 enum class LetterStatus {
     GRAY,
     YELLOW,
@@ -58,6 +66,14 @@ data class PlacedTile(
     val isBlank: Boolean = false
 )
 
+data class WordHooks(
+    val frontHooks: List<Char> = emptyList(),
+    val backHooks: List<Char> = emptyList()
+) {
+    val totalCount: Int get() = frontHooks.size + backHooks.size
+    val isEmpty: Boolean get() = frontHooks.isEmpty() && backHooks.isEmpty()
+}
+
 data class MoveResult(
     val word: String,
     val row: Int,
@@ -66,10 +82,21 @@ data class MoveResult(
     val score: Int,
     val tilesUsed: List<PlacedTile>,
     val crossWords: List<String>,
-    val isBingo: Boolean
+    val isBingo: Boolean,
+    val mainWordScore: Int = score,
+    val crossWordScores: List<Pair<String, Int>> = emptyList(),
+    val bonusHits: List<String> = emptyList(),
+    val bingoBonusApplied: Int = 0,
+    val rackLeave: String = "",
+    val leaveScore: Double = 0.0,
+    val equityScore: Double = score.toDouble(),
+    val hooks: WordHooks = WordHooks()
 ) {
     val coordinateLabel: String
         get() = "${'A' + row}${col + 1} ${direction.label}"
+
+    val isPowerPlay: Boolean
+        get() = isBingo || bonusHits.any { it == "TW" || it == "TL" }
 }
 
 data class UnscrambleResult(
@@ -96,7 +123,11 @@ data class WordCheckResult(
     val validInWwf: Boolean,
     val scrabbleScore: Int,
     val wwfScore: Int,
-    val letterCount: Int
+    val letterCount: Int,
+    val definition: String? = null,
+    val origin: String? = null,
+    val hooks: WordHooks = WordHooks(),
+    val frequencyRank: Int? = null
 )
 
 data class SpellingBeeWord(
@@ -109,6 +140,10 @@ data class DictionaryStats(
     val twlCount: Int = 0,
     val sowpodsCount: Int = 0,
     val wwfCount: Int = 0,
+    val definitionCount: Int = 0,
+    val etymologyCount: Int = 0,
+    val frequencyCount: Int = 0,
+    val offlineDbReady: Boolean = false,
     val customTwlLoaded: Boolean = false,
     val customSowpodsLoaded: Boolean = false,
     val customWwfLoaded: Boolean = false,
@@ -118,6 +153,38 @@ data class DictionaryStats(
     val isLoading: Boolean = true,
     val lastError: String? = null
 )
+
+data class TileBagEntry(
+    val symbol: Char,
+    val total: Int,
+    val remaining: Int,
+    val onBoard: Int,
+    val inRack: Int,
+    val pointValue: Int
+) {
+    val isDepleted: Boolean get() = remaining <= 0
+    val isOverdrawn: Boolean get() = remaining < 0
+}
+
+data class TileBagSnapshot(
+    val entries: List<TileBagEntry>,
+    val totalInGame: Int,
+    val totalUnseen: Int,
+    val totalOnBoard: Int,
+    val totalInRack: Int,
+    val vowelsUnseen: Int,
+    val consonantsUnseen: Int,
+    val blanksUnseen: Int,
+    val highValueUnseen: List<TileBagEntry>,
+    val overdrawnSymbols: List<Char>
+) {
+    val percentPlayed: Float
+        get() = if (totalInGame <= 0) 0f else ((totalOnBoard + totalInRack).toFloat() / totalInGame).coerceIn(0f, 1f)
+
+    val vowelRatioPercent: Int
+        get() = if (vowelsUnseen + consonantsUnseen <= 0) 0
+        else ((vowelsUnseen.toFloat() / (vowelsUnseen + consonantsUnseen)) * 100f).toInt()
+}
 
 object BoardLayout {
     const val SIZE = 15
