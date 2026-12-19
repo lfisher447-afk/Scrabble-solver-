@@ -77,6 +77,16 @@ jobs:
             fi
           fi
 
+      - name: Restore cached permanent release keystore
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            my-upload-key.jks
+            .ci-keystore-pass
+          key: tilefinder-permanent-release-keystore-v1
+          restore-keys: |
+            tilefinder-permanent-release-keystore-
+
       - name: Prepare signing keystore for test resources
         env:
           SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
@@ -150,6 +160,17 @@ jobs:
           sed -i -E "s/(versionCode\s*=\s*)[0-9]+/\1$NEW_CODE/" app/build.gradle.kts
           grep -q "versionCode = $NEW_CODE" app/build.gradle.kts
 
+      - name: Restore cached permanent release keystore
+        id: keystore_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            my-upload-key.jks
+            .ci-keystore-pass
+          key: tilefinder-permanent-release-keystore-v1
+          restore-keys: |
+            tilefinder-permanent-release-keystore-
+
       - name: Prepare release signing keystore
         id: keystore
         env:
@@ -160,6 +181,15 @@ jobs:
         run: |
           chmod +x tools/setup-keystore.sh tools/verify-keystore.sh
           bash tools/setup-keystore.sh
+
+      - name: Save newly generated permanent keystore to cache
+        if: ${{ steps.keystore.outputs.signing_source == 'generated:permanent-cached' && steps.keystore_cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            my-upload-key.jks
+            .ci-keystore-pass
+          key: tilefinder-permanent-release-keystore-v1
 
       - name: Assemble Release APK
         run: |
@@ -222,17 +252,20 @@ jobs:
             echo "- **APK SHA-256:** \`${SHA256_HASH}\`"
             echo "- **Build Number:** \`${VERSION_CODE}\`"
             echo "- **Signing Key ID:** \`${APK_CERT_SHORT}…\` (\`${SIGNING_SOURCE}\`)"
-            if [ "$SIGNING_SOURCE" = "ephemeral" ]; then
+            if [ "$SIGNING_SOURCE" = "generated:permanent-cached" ] || [ "$SIGNING_SOURCE" = "cache:permanent-keystore" ]; then
               echo ""
-              echo "> **Note:** Built with a one-off ephemeral key because neither \`SIGNING_KEYSTORE_BASE64\` secret nor \`my-upload-key.jks\` was present. Add \`SIGNING_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` repository secrets so future releases update in-place."
+              echo "> **Note:** Signed with the persistent cached release keystore (\`${SIGNING_SOURCE}\`) so consecutive builds share the same certificate for in-place updates. For permanent archival beyond GitHub's cache retention window, set \`SIGNING_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` in Repository Secrets."
             fi
             echo ""
           } > dist/release-notes-header.md
 
           {
             echo "## TileFinder Release Build Summary"
-            if [ "$SIGNING_SOURCE" = "ephemeral" ]; then
-              echo "> **WARNING:** Built with an **ephemeral** keystore! Add \`SIGNING_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` in Repository Secrets so future GitHub Releases can update in-place."
+            if [ "$SIGNING_SOURCE" = "generated:permanent-cached" ]; then
+              echo "> **INFO:** Generated a **new permanent release keystore** (with random password) and saved it to Actions cache (\`tilefinder-permanent-release-keystore-v1\`) so future builds reuse it automatically. To pin it permanently beyond cache eviction, configure \`SIGNING_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` in Repository Secrets."
+              echo ""
+            elif [ "$SIGNING_SOURCE" = "cache:permanent-keystore" ]; then
+              echo "> **INFO:** Reused the **cached permanent release keystore** (\`tilefinder-permanent-release-keystore-v1\`) for in-place updates."
               echo ""
             fi
             echo "| Property | Value |"

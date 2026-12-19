@@ -4,24 +4,46 @@ set -euo pipefail
 # Prepares both release (my-upload-key.jks, alias 'upload') and debug (debug.keystore)
 # keystores so Gradle assembleRelease and testDebugUnitTest succeed in CI without
 # modifying app/build.gradle.kts signingConfigs.
+#
+# Priority order for permanent release signing across builds:
+#   1. SIGNING_KEYSTORE_BASE64 secret (+ STORE_PASSWORD / KEY_PASSWORD)
+#   2. Restored permanent CI keystore (my-upload-key.jks + .ci-keystore-pass via actions/cache)
+#   3. Local my-upload-key.jks file already present on disk
+#   4. Auto-generate ONCE with a strong random password and save metadata for actions/cache persistence
 
 ROOT_DIR="$(pwd)"
 RELEASE_KEYSTORE="${KEYSTORE_PATH:-${ROOT_DIR}/my-upload-key.jks}"
+CACHED_PASS_FILE="${ROOT_DIR}/.ci-keystore-pass"
 DEBUG_KEYSTORE="${ROOT_DIR}/debug.keystore"
-SIGNING_SOURCE="ephemeral"
-
-EFFECTIVE_STORE_PASS="${STORE_PASSWORD:-android}"
-EFFECTIVE_KEY_PASS="${KEY_PASSWORD:-android}"
+SIGNING_SOURCE="generated:permanent-cached"
 
 if [ -n "${SIGNING_KEYSTORE_BASE64:-}" ]; then
   echo "Decoding release keystore from SIGNING_KEYSTORE_BASE64..."
   printf '%s' "$SIGNING_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RELEASE_KEYSTORE"
+  EFFECTIVE_STORE_PASS="${STORE_PASSWORD:-android}"
+  EFFECTIVE_KEY_PASS="${KEY_PASSWORD:-$EFFECTIVE_STORE_PASS}"
   SIGNING_SOURCE="secret:SIGNING_KEYSTORE_BASE64"
+elif [ -f "$RELEASE_KEYSTORE" ] && [ -f "$CACHED_PASS_FILE" ]; then
+  echo "Reusing cached permanent release keystore at $RELEASE_KEYSTORE"
+  EFFECTIVE_STORE_PASS="$(cat "$CACHED_PASS_FILE")"
+  EFFECTIVE_KEY_PASS="$EFFECTIVE_STORE_PASS"
+  SIGNING_SOURCE="cache:permanent-keystore"
 elif [ -f "$RELEASE_KEYSTORE" ]; then
   echo "Using existing release keystore at $RELEASE_KEYSTORE"
+  EFFECTIVE_STORE_PASS="${STORE_PASSWORD:-android}"
+  EFFECTIVE_KEY_PASS="${KEY_PASSWORD:-$EFFECTIVE_STORE_PASS}"
   SIGNING_SOURCE="file:my-upload-key.jks"
 else
-  echo "No release keystore found; generating ephemeral release keystore (alias=upload)..."
+  echo "Generating permanent release keystore (alias=upload, 10000-day validity)..."
+  if [ -n "${STORE_PASSWORD:-}" ]; then
+    EFFECTIVE_STORE_PASS="$STORE_PASSWORD"
+    EFFECTIVE_KEY_PASS="${KEY_PASSWORD:-$STORE_PASSWORD}"
+  else
+    EFFECTIVE_STORE_PASS="$(openssl rand -base64 24 | tr -d '\n/+=' | cut -c1-24)"
+    EFFECTIVE_KEY_PASS="$EFFECTIVE_STORE_PASS"
+  fi
+  umask 077
+  printf '%s' "$EFFECTIVE_STORE_PASS" > "$CACHED_PASS_FILE"
   keytool -genkeypair -v \
     -keystore "$RELEASE_KEYSTORE" \
     -alias upload \
@@ -30,8 +52,9 @@ else
     -validity 10000 \
     -storepass "$EFFECTIVE_STORE_PASS" \
     -keypass "$EFFECTIVE_KEY_PASS" \
-    -dname "CN=TileFinder CI,O=TileFinder,C=US"
-  SIGNING_SOURCE="ephemeral"
+    -dname "CN=TileFinder Release,O=TileFinder,C=US"
+  chmod 600 "$RELEASE_KEYSTORE" "$CACHED_PASS_FILE" || true
+  SIGNING_SOURCE="generated:permanent-cached"
 fi
 
 if [ -n "${DEBUG_KEYSTORE_BASE64:-}" ]; then

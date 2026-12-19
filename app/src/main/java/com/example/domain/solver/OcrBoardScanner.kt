@@ -8,7 +8,9 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.media.ExifInterface
 import android.net.Uri
+import android.util.Log
 import com.example.data.BoardCell
 import com.example.data.BoardLayout
 import com.example.data.GameMode
@@ -55,7 +57,8 @@ data class ScanDebugData(
     val boardCells: List<BoardCellDebug>,
     val alignmentConfidence: Int,
     val rackConfidence: Int,
-    val overallConfidence: Int
+    val overallConfidence: Int,
+    val debugLogSummary: String = ""
 )
 
 data class OcrScanResult(
@@ -119,6 +122,7 @@ private data class GlyphOcrHit(
  * 5. Slices the bottom rack into up to 7 individual tile bitmaps and OCRs each tile cleanly.
  */
 object OcrBoardScanner {
+    private const val TAG = "OcrBoardScanner"
     private const val SIZE = BoardLayout.SIZE
     private const val WARP_SIZE = 900
     private const val CELL_PX = WARP_SIZE / SIZE // 60px per cell
@@ -132,12 +136,13 @@ object OcrBoardScanner {
     suspend fun scanBoardScreenshot(
         context: Context,
         uri: Uri,
-        manualQuad: NormalizedQuad? = null
+        manualQuad: NormalizedQuad? = null,
+        debugLogger: ((String) -> Unit)? = null
     ): Result<OcrScanResult> = withContext(Dispatchers.IO) {
         try {
-            val bitmap = decodeScaledBitmap(context, uri, maxDimension = 1280)
+            val (bitmap, exifNote) = decodeScaledBitmapWithExif(context, uri, maxDimension = 1280)
                 ?: return@withContext Result.failure(IllegalArgumentException("Could not decode image"))
-            runFullBoardScan(bitmap, manualQuad)
+            runFullBoardScan(bitmap, manualQuad, exifNote, debugLogger)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -145,10 +150,11 @@ object OcrBoardScanner {
 
     suspend fun rescanWithManualQuad(
         sourceBitmap: Bitmap,
-        manualQuad: NormalizedQuad
+        manualQuad: NormalizedQuad,
+        debugLogger: ((String) -> Unit)? = null
     ): Result<OcrScanResult> = withContext(Dispatchers.IO) {
         try {
-            runFullBoardScan(sourceBitmap, manualQuad)
+            runFullBoardScan(sourceBitmap, manualQuad, "manual_rescan", debugLogger)
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -156,8 +162,18 @@ object OcrBoardScanner {
 
     private suspend fun runFullBoardScan(
         bitmap: Bitmap,
-        manualQuad: NormalizedQuad?
+        manualQuad: NormalizedQuad?,
+        exifNote: String,
+        debugLogger: ((String) -> Unit)?
     ): Result<OcrScanResult> {
+        val logBuf = StringBuilder()
+        fun logLine(line: String) {
+            Log.d(TAG, line)
+            debugLogger?.invoke(line)
+            if (logBuf.isNotEmpty()) logBuf.append('\n')
+            logBuf.append(line)
+        }
+
         val detectedCandidate = if (manualQuad == null) detectBoardCandidate(bitmap) else null
         val quad = manualQuad ?: NormalizedQuad.fromRect(
             left = detectedCandidate!!.left,
@@ -168,6 +184,15 @@ object OcrBoardScanner {
             height = bitmap.height
         )
         val alignmentConf = if (manualQuad != null) 96 else detectedCandidate!!.confidence
+
+        val boardRectPx = Rect(
+            (min(quad.topLeft.x, quad.bottomLeft.x) * bitmap.width).roundToInt(),
+            (min(quad.topLeft.y, quad.topRight.y) * bitmap.height).roundToInt(),
+            (max(quad.topRight.x, quad.bottomRight.x) * bitmap.width).roundToInt(),
+            (max(quad.bottomLeft.y, quad.bottomRight.y) * bitmap.height).roundToInt()
+        )
+        logLine("Image=${bitmap.width}x${bitmap.height} exif=$exifNote mode=${if (manualQuad != null) "MANUAL_QUAD" else "AUTO_GRID"}")
+        logLine("BoardRect=[${boardRectPx.left},${boardRectPx.top},${boardRectPx.right},${boardRectPx.bottom}] align=${alignmentConf}%")
 
         val warpedBoard = warpQuadToSquare(bitmap, quad, WARP_SIZE)
         val detectedMode = detectGameModeFromWarpedBoard(warpedBoard)
@@ -289,7 +314,8 @@ object OcrBoardScanner {
         val (rackResult, rackBounds) = extractRackByIndividualSlicing(
             bitmap = bitmap,
             searchTop = rackSearchTop,
-            searchBottom = rackSearchBottom
+            searchBottom = rackSearchBottom,
+            logSink = ::logLine
         )
 
         val avgBoardTileConf = if (detectedCount > 0) {
@@ -306,6 +332,13 @@ object OcrBoardScanner {
             rackConf = rackResult.rackConfidence,
             rackLength = rackResult.rack.length
         )
+
+        logLine("BoardTiles=$detectedCount ambiguous=${ambiguousCells.size} overall=${overallConf}%")
+        if (ambiguousCells.isNotEmpty()) {
+            val ambLabels = ambiguousCells.sortedWith(compareBy({ it.first }, { it.second }))
+                .joinToString(",") { "${'A' + it.first}${it.second + 1}" }
+            logLine("AmbiguousCells=[$ambLabels]")
+        }
 
         val modeHint = when (detectedMode) {
             GameMode.WWF -> "WWF board"
@@ -334,7 +367,8 @@ object OcrBoardScanner {
             boardCells = cellDebugList.sortedWith(compareBy({ it.row }, { it.col })),
             alignmentConfidence = alignmentConf,
             rackConfidence = rackResult.rackConfidence,
-            overallConfidence = overallConf
+            overallConfidence = overallConf,
+            debugLogSummary = logBuf.toString()
         )
 
         return Result.success(
@@ -356,16 +390,25 @@ object OcrBoardScanner {
      * Dedicated 7-tile rack screenshot detector. Works on both full portrait screenshots and
      * cropped rack strips using individual tile slicing + subscript-free OCR.
      */
-    suspend fun scanRackScreenshot(context: Context, uri: Uri): Result<RackScanResult> =
+    suspend fun scanRackScreenshot(
+        context: Context,
+        uri: Uri,
+        debugLogger: ((String) -> Unit)? = null
+    ): Result<RackScanResult> =
         withContext(Dispatchers.IO) {
             try {
-                val bitmap = decodeScaledBitmap(context, uri, maxDimension = 1280)
+                val (bitmap, exifNote) = decodeScaledBitmapWithExif(context, uri, maxDimension = 1280)
                     ?: return@withContext Result.failure(IllegalArgumentException("Could not decode image"))
                 val aspect = bitmap.height.toFloat() / max(1, bitmap.width)
                 val isCroppedStrip = aspect < 0.65f
                 val top = if (isCroppedStrip) 0 else (bitmap.height * 0.62f).toInt()
                 val bottom = if (isCroppedStrip) bitmap.height else (bitmap.height * 0.97f).toInt()
-                val (result, _) = extractRackByIndividualSlicing(bitmap, top, bottom)
+                val logSink: (String) -> Unit = { line ->
+                    Log.d(TAG, line)
+                    debugLogger?.invoke(line)
+                }
+                logSink("RackScan image=${bitmap.width}x${bitmap.height} exif=$exifNote band=[$top..$bottom]")
+                val (result, _) = extractRackByIndividualSlicing(bitmap, top, bottom, logSink)
                 Result.success(result)
             } catch (e: Exception) {
                 Result.failure(e)
@@ -854,7 +897,8 @@ object OcrBoardScanner {
     private suspend fun extractRackByIndividualSlicing(
         bitmap: Bitmap,
         searchTop: Int,
-        searchBottom: Int
+        searchBottom: Int,
+        logSink: (String) -> Unit = {}
     ): Pair<RackScanResult, Rect?> {
         val w = bitmap.width
         val safeTop = searchTop.coerceIn(0, bitmap.height - 1)
@@ -950,6 +994,8 @@ object OcrBoardScanner {
             spans.last().end.coerceAtMost(bitmap.width),
             bandBottom
         )
+        val spanSummary = spans.joinToString(",") { "[${it.start}..${it.end}]" }
+        logSink("RackBounds=[${rackBounds.left},${rackBounds.top},${rackBounds.right},${rackBounds.bottom}] spans(${spans.size})=$spanSummary")
 
         // Step 3: Crop every individual tile to its upper-center glyph zone (remove subscript!)
         val slices = spans.mapIndexed { idx, span ->
@@ -1143,7 +1189,11 @@ object OcrBoardScanner {
         }
     }
 
-    private fun decodeScaledBitmap(context: Context, uri: Uri, maxDimension: Int): Bitmap? {
+    private fun decodeScaledBitmapWithExif(
+        context: Context,
+        uri: Uri,
+        maxDimension: Int
+    ): Pair<Bitmap, String>? {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)?.use {
             BitmapFactory.decodeStream(it, null, opts)
@@ -1154,8 +1204,52 @@ object OcrBoardScanner {
             sample *= 2
         }
         val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return context.contentResolver.openInputStream(uri)?.use {
+        val decoded = context.contentResolver.openInputStream(uri)?.use {
             BitmapFactory.decodeStream(it, null, decodeOpts)
+        } ?: return null
+
+        val orientation = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val matrix = Matrix()
+        val label = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> {
+                matrix.postRotate(90f); "rot90"
+            }
+            ExifInterface.ORIENTATION_ROTATE_180 -> {
+                matrix.postRotate(180f); "rot180"
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> {
+                matrix.postRotate(270f); "rot270"
+            }
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> {
+                matrix.postScale(-1f, 1f); "flipH"
+            }
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> {
+                matrix.postScale(1f, -1f); "flipV"
+            }
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f); matrix.postScale(-1f, 1f); "transpose"
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f); matrix.postScale(-1f, 1f); "transverse"
+            }
+            else -> "normal"
         }
+
+        if (matrix.isIdentity) return decoded to label
+
+        val rotated = runCatching {
+            Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        }.getOrNull() ?: return decoded to "$label(failed)"
+
+        if (rotated !== decoded) decoded.recycle()
+        return rotated to label
     }
 }
