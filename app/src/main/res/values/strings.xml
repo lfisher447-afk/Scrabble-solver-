@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">TileFinder</string>
+    <string name="nav_unscramble">Unscramble</string>
+    <string name="nav_board">Board</string>
+    <string name="nav_check">Check</string>
+    <string name="nav_puzzles">Puzzles</string>
+    <string name="nav_settings">Settings</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_import_screenshot">Import Board Screenshot</string>
+    <string name="action_import_dictionary">Import Custom Dictionary (.txt)</string>
+    <string name="action_find_moves">Find Best Moves</string>
+    <string name="action_apply_move">Apply to Board</string>
+    <string name="action_filters">Filters</string>
+    <string name="label_copied">Copied "%1$s" to clipboard</string>
+</resources>

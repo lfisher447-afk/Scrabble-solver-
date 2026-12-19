@@ -1,0 +1,291 @@
+name: Build & Publish Release APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag name (leave blank to auto-use v<versionName> from app/build.gradle.kts)'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark release as pre-release'
+        type: boolean
+        required: false
+        default: false
+      skip_tests:
+        description: 'Skip unit tests (checked by default; uncheck on manual run to execute unit tests)'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  GRADLE_OPTS: >-
+    -Dorg.gradle.jvmargs=-Xmx5120m -XX:+UseG1GC -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8
+    -Dkotlin.daemon.jvm.options=-Xmx2048m
+
+jobs:
+  unit-tests:
+    name: Unit Tests (:app)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.skip_tests }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Cache Robolectric & Maven artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-m2-robolectric-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-m2-robolectric-
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
+      - name: Ensure Android SDK platform and build-tools
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+            COMPILE_SDK=$(grep -oE 'release\([0-9]+\)' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+' || echo "36")
+            if [ ! -d "${ANDROID_HOME}/platforms/android-${COMPILE_SDK}" ]; then
+              yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+                "platforms;android-${COMPILE_SDK}" \
+                "build-tools;${COMPILE_SDK}.0.0" || true
+            fi
+          fi
+
+      - name: Prepare signing keystore for test resources
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x tools/setup-keystore.sh tools/verify-keystore.sh
+          bash tools/setup-keystore.sh
+
+      - name: Run unit tests
+        run: |
+          chmod +x gradlew
+          if ! ./gradlew :app:testDebugUnitTest \
+            --no-daemon --parallel --build-cache --max-workers=4 --console=plain; then
+            rm -rf ~/.gradle/caches/modules-2/metadata-* ~/.gradle/caches/modules-2/files-2.1/com.google.devtools.ksp || true
+            ./gradlew :app:testDebugUnitTest \
+              --no-daemon --parallel --refresh-dependencies --max-workers=4 --console=plain
+          fi
+
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          retention-days: 7
+          path: app/build/reports/tests/
+
+  build-release-apk:
+    name: Build & Verify Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      release_tag: ${{ steps.package.outputs.release_tag }}
+      version_name: ${{ steps.package.outputs.version_name }}
+      version_code: ${{ steps.package.outputs.version_code }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
+
+      - name: Ensure Android SDK platform and build-tools
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+            COMPILE_SDK=$(grep -oE 'release\([0-9]+\)' app/build.gradle.kts | head -n1 | grep -oE '[0-9]+' || echo "36")
+            if [ ! -d "${ANDROID_HOME}/platforms/android-${COMPILE_SDK}" ]; then
+              yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+                "platforms;android-${COMPILE_SDK}" \
+                "build-tools;${COMPILE_SDK}.0.0" || true
+            fi
+          fi
+
+      - name: Auto-increment versionCode from GitHub run number
+        run: |
+          RUN_NUM=${{ github.run_number }}
+          BASE_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          BASE_CODE=${BASE_CODE:-1}
+          NEW_CODE=$((BASE_CODE + RUN_NUM))
+          echo "Updating versionCode in app/build.gradle.kts from $BASE_CODE to $NEW_CODE (run #$RUN_NUM)"
+          sed -i -E "s/(versionCode\s*=\s*)[0-9]+/\1$NEW_CODE/" app/build.gradle.kts
+          grep -q "versionCode = $NEW_CODE" app/build.gradle.kts
+
+      - name: Prepare release signing keystore
+        id: keystore
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x tools/setup-keystore.sh tools/verify-keystore.sh
+          bash tools/setup-keystore.sh
+
+      - name: Assemble Release APK
+        run: |
+          chmod +x gradlew
+          if ! ./gradlew :app:assembleRelease \
+            --no-daemon --parallel --build-cache --max-workers=4 --console=plain; then
+            rm -rf ~/.gradle/caches/modules-2/metadata-* ~/.gradle/caches/modules-2/files-2.1/com.google.devtools.ksp || true
+            ./gradlew :app:assembleRelease \
+              --no-daemon --parallel --refresh-dependencies --max-workers=4 --console=plain
+          fi
+
+      - name: Verify APK signature, package & checksum
+        id: package
+        run: |
+          VERSION_NAME=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -E 'versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.release_tag }}" ]; then
+            TAG_NAME="${{ inputs.release_tag }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG_NAME="${{ github.ref_name }}"
+          else
+            TAG_NAME="v${VERSION_NAME}"
+          fi
+
+          RAW_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$RAW_APK" ]; then
+            echo "Error: Release APK not found at $RAW_APK" >&2
+            exit 1
+          fi
+
+          APKSIGNER=$(ls -1 "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n1 || true)
+          SIGNER_INFO="apksigner not found on runner (skipped)"
+          APK_CERT_SHA256="${{ steps.keystore.outputs.cert_sha256 }}"
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$RAW_APK"
+            SIGNER_INFO=$("$APKSIGNER" verify --print-certs "$RAW_APK" | head -n 6)
+            EXTRACTED_DIGEST=$("$APKSIGNER" verify --print-certs "$RAW_APK" | sed -n 's/.*SHA-256 digest:[[:space:]]*//p' | head -n1 || true)
+            if [ -n "$EXTRACTED_DIGEST" ]; then
+              APK_CERT_SHA256="$EXTRACTED_DIGEST"
+            fi
+          fi
+          APK_CERT_SHORT=$(printf '%s' "${APK_CERT_SHA256:-unknown}" | tr -d ':' | tr '[:upper:]' '[:lower:]' | cut -c1-10)
+          SIGNING_SOURCE="${{ steps.keystore.outputs.signing_source }}"
+
+          mkdir -p dist
+          APK_NAME="TileFinder-v${VERSION_NAME}-release.apk"
+          cp "$RAW_APK" "dist/${APK_NAME}"
+          (cd dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          SHA256_HASH=$(cut -d' ' -f1 "dist/${APK_NAME}.sha256")
+          APK_SIZE=$(du -h "dist/${APK_NAME}" | cut -f1)
+
+          echo "release_tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Download & Integrity"
+            echo "- **APK:** \`${APK_NAME}\` (${APK_SIZE})"
+            echo "- **APK SHA-256:** \`${SHA256_HASH}\`"
+            echo "- **Build Number:** \`${VERSION_CODE}\`"
+            echo "- **Signing Key ID:** \`${APK_CERT_SHORT}…\` (\`${SIGNING_SOURCE}\`)"
+            if [ "$SIGNING_SOURCE" = "ephemeral" ]; then
+              echo ""
+              echo "> **Note:** Built with a one-off ephemeral key because neither \`SIGNING_KEYSTORE_BASE64\` secret nor \`my-upload-key.jks\` was present. Add \`SIGNING_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` repository secrets so future releases update in-place."
+            fi
+            echo ""
+          } > dist/release-notes-header.md
+
+          {
+            echo "## TileFinder Release Build Summary"
+            if [ "$SIGNING_SOURCE" = "ephemeral" ]; then
+              echo "> **WARNING:** Built with an **ephemeral** keystore! Add \`SIGNING_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` in Repository Secrets so future GitHub Releases can update in-place."
+              echo ""
+            fi
+            echo "| Property | Value |"
+            echo "| --- | --- |"
+            echo "| Version | \`v${VERSION_NAME}\` (\`${VERSION_CODE}\`) |"
+            echo "| Release Tag | \`${TAG_NAME}\` |"
+            echo "| APK File | \`${APK_NAME}\` (${APK_SIZE}) |"
+            echo "| APK SHA-256 | \`${SHA256_HASH}\` |"
+            echo "| Signing Source | \`${SIGNING_SOURCE}\` |"
+            echo "| Signing Key ID | \`${APK_CERT_SHORT}…\` (\`${APK_CERT_SHA256}\`) |"
+            echo ""
+            echo "<details><summary>APK Signing Details</summary>"
+            echo ""
+            echo "\`\`\`"
+            echo "${SIGNER_INFO}"
+            echo "\`\`\`"
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TileFinder-release-apk
+          retention-days: 30
+          path: |
+            dist/*.apk
+            dist/*.sha256
+            dist/release-notes-header.md
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [unit-tests, build-release-apk]
+    if: >-
+      always() &&
+      needs.build-release-apk.result == 'success' &&
+      (needs.unit-tests.result == 'success' || needs.unit-tests.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download packaged APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: TileFinder-release-apk
+          path: dist
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-release-apk.outputs.release_tag }}
+          name: TileFinder ${{ needs.build-release-apk.outputs.release_tag }}
+          prerelease: ${{ inputs.prerelease == true }}
+          body_path: dist/release-notes-header.md
+          generate_release_notes: true
+          files: |
+            dist/*.apk
+            dist/*.sha256
