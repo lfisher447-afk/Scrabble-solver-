@@ -59,32 +59,64 @@ val LightOnSurfaceVariant = Color(0xFF5D574C)
 val LightOutline = Color(0xFF8C8476)
 val LightOutlineVariant = Color(0xFFD0C9BC)
 
-// Board Multiplier & Tile Tokens
-val BoardBgDark = Color(0xFF121A17)
-val BoardBgLight = Color(0xFF21312B)
-val BoardCellEmptyDark = Color(0xFF24332E)
-val BoardCellEmptyLight = Color(0xFF2D423A)
-val BoardGridLine = Color(0xFF111815)
+// Authentic Scrabble GO Board Frame, Multipliers & Tile Tokens
+val BoardBgDark = Color(0xFF0E303D)          // Deep Scrabble GO teal-navy frame shadow
+val BoardBgLight = Color(0xFF1D5466)         // Upper frame rim bevel highlight
+val BoardFrameRim = Color(0xFF2B6F84)        // Outer subtle edge catchlight
+val BoardCellEmptyDark = Color(0xFFDFE4E7)   // Crisp classic Scrabble GO empty cell
+val BoardCellEmptyLight = Color(0xFFECEFF1)  // Empty cell top gradient highlight
+val BoardCellEmptyWwf = Color(0xFFE3E7EC)    // WWF clean light tile cell
+val BoardGridLine = Color(0xFFB5C0C6)        // Subtle recessed mortar groove between cells
 
-val BonusTWScrabble = Color(0xFFC03939)
-val BonusDWScrabble = Color(0xFFC9786A)
-val BonusTLScrabble = Color(0xFF2A6FA8)
-val BonusDLScrabble = Color(0xFF5292B8)
-val BonusStar = Color(0xFFD9A331)
+// Scrabble GO Multiplier Squares (Iconic Classic Board)
+val BonusTWScrabble = Color(0xFFD9353B)      // Vibrant crimson TW
+val BonusTWScrabbleTop = Color(0xFFEA4C52)
+val BonusDWScrabble = Color(0xFFEA7C87)      // Classic coral-pink DW
+val BonusDWScrabbleTop = Color(0xFFF398A1)
+val BonusTLScrabble = Color(0xFF1B64B6)      // Deep royal cobalt TL
+val BonusTLScrabbleTop = Color(0xFF2E7ED2)
+val BonusDLScrabble = Color(0xFF4CA8DA)      // Crisp sky-blue DL
+val BonusDLScrabbleTop = Color(0xFF6BC0EC)
+val BonusStar = Color(0xFFEA6E79)            // Center star rose-coral base
+val BonusStarTop = Color(0xFFF48E97)
 
-val BonusTWWwf = Color(0xFFC24F32)
-val BonusDWWwf = Color(0xFFBC7B2C)
-val BonusTLWwf = Color(0xFF2F7E4C)
-val BonusDLWwf = Color(0xFF3E78A3)
+// WWF Multiplier Squares
+val BonusTWWwf = Color(0xFFD84B28)
+val BonusTWWwfTop = Color(0xFFEC6440)
+val BonusDWWwf = Color(0xFFD97828)
+val BonusDWWwfTop = Color(0xFFEC9240)
+val BonusTLWwf = Color(0xFF2A8F4A)
+val BonusTLWwfTop = Color(0xFF3CA85E)
+val BonusDLWwf = Color(0xFF3078B8)
+val BonusDLWwfTop = Color(0xFF4692D2)
 
-// Tactile Letter Tiles
-val TileFaceIvory = Color(0xFFF5E8C8)
-val TileBevelIvory = Color(0xFFD4C198)
-val TileTextDark = Color(0xFF1B1712)
-val TileFaceBlank = Color(0xFFEDE2C7)
-val TileFacePreview = Color(0xFFF2C94C)
-val TileBevelPreview = Color(0xFFB58E1A)
-val TileTextWildcard = Color(0xFF8F5F00)
+// Authentic Tactile Wooden/Ivory Letter Tiles
+val TileFaceIvory = Color(0xFFECDEC0)        // Bottom warm cream-maple face
+val TileFaceIvoryTop = Color(0xFFFCF5E4)     // Top specular cream highlight
+val TileBevelIvory = Color(0xFFC4AD80)       // Thick 3D wood lower bevel
+val TileBorderIvory = Color(0xFFE0CCA4)      // Inner rim catchlight
+val TileTextDark = Color(0xFF1A1611)         // Deep crisp espresso-black glyph
+val TileFaceBlank = Color(0xFFF6EED9)
+val TileFacePreview = Color(0xFFFFD147)      // Luminous Scrabble GO preview gold
+val TileFacePreviewTop = Color(0xFFFFE580)
+val TileBevelPreview = Color(0xFFC78B0E)
+val TileTextWildcard = Color(0xFF0E6E8C)     // Distinct teal ink for played blanks
+
+// Floating Score Badge Pill (Signature Scrabble GO indicator)
+val ScoreBadgeBlue = Color(0xFF1668C4)
+val ScoreBadgeBlueTop = Color(0xFF2B8BF2)
+val ScoreBadgeBingo = Color(0xFF168A4C)
+val ScoreBadgeBingoTop = Color(0xFF2DB86E)
+
+// Authentic Carved Wooden Rack Tray
+val RackWoodDark = Color(0xFF4A2E1A)
+val RackWoodMid = Color(0xFF6B4426)
+val RackWoodLip = Color(0xFF8C5D38)
+val RackSlotRecess = Color(0xFF2F1C0E)
+
+// Last-Played Highlight & Ambiguous Scan Alert
+val LastPlayedBorder = Color(0xFF22C55E)
+val AmbiguousAlertBorder = Color(0xFFFFA726)
 
 // Wordle Colors
 val WordleGray = Color(0xFF47515C)

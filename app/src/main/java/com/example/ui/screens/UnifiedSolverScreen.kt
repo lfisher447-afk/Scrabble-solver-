@@ -30,8 +30,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Backspace
 import androidx.compose.material.icons.filled.Check
@@ -48,6 +51,8 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Spellcheck
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -90,12 +95,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.BonusType
+import com.example.data.Direction
 import com.example.data.MoveResult
 import com.example.data.MoveSortMode
+import com.example.data.ScoringEngine
 import com.example.ui.TileFinderViewModel
 import com.example.ui.components.GameModeSegmentedBar
 import com.example.ui.components.PointBadge
 import com.example.ui.components.ScrabbleBoardGrid
+import com.example.ui.components.ScrabbleGoRackTray
 import com.example.ui.components.TactileLetterTile
 import com.example.ui.components.bonusSquareColor
 import com.example.ui.sheets.MoveDetailSheet
@@ -411,6 +419,20 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                                 modifier = Modifier.testTag("toggle_auto_suggest_chip")
                             )
 
+                            FilterChip(
+                                selected = state.isBoardZoomed,
+                                onClick = { viewModel.toggleBoardZoom() },
+                                label = { Text(if (state.isBoardZoomed) "1× Fit" else "Zoom") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (state.isBoardZoomed) Icons.Filled.ZoomOut else Icons.Filled.ZoomIn,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                },
+                                modifier = Modifier.testTag("toggle_board_zoom_chip")
+                            )
+
                             AssistChip(
                                 onClick = { viewModel.loadExamplePosition() },
                                 label = { Text("Demo") },
@@ -563,15 +585,19 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                 }
             }
 
-            // 15x15 Interactive Precision Board
-            item(key = "board_grid_${state.version}_${gameMode.name}_${showCoordinates}") {
+            // 15x15 Authentic Scrabble GO Interactive Board
+            item(key = "board_grid_${state.version}_${gameMode.name}_${showCoordinates}_${state.isBoardZoomed}_${state.selectedCell}_${state.selectedMove?.word}_${state.selectedMove?.row}_${state.selectedMove?.col}") {
                 ScrabbleBoardGrid(
                     tiles = state.tiles,
                     bonusGrid = state.bonusGrid,
                     previewTiles = previewMap,
+                    previewMove = state.selectedMove,
+                    selectedCell = state.selectedCell,
+                    lastPlayedCells = state.lastPlayedCells,
                     mode = gameMode,
                     showCoordinates = showCoordinates,
                     ambiguousCells = state.ambiguousCells,
+                    isZoomed = state.isBoardZoomed,
                     onCellClick = { r, c -> viewModel.selectBoardCell(r, c) }
                 )
             }
@@ -658,22 +684,48 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                             }
                         }
 
-                        // Tactile tile rack + quick wildcard (?) add
+                        // Authentic carved wooden 7-slot Scrabble GO Rack Tray
+                        val usedLetters = remember(state.selectedMove) {
+                            state.selectedMove?.tilesUsed?.map { if (it.isBlank) '?' else it.letter } ?: emptyList()
+                        }
+                        var selectedRackSlot by remember { mutableStateOf<Int?>(null) }
+
+                        ScrabbleGoRackTray(
+                            rack = state.rack,
+                            mode = gameMode,
+                            usedPreviewLetters = usedLetters,
+                            onSlotClick = { slot, ch ->
+                                if (ch == null) {
+                                    viewModel.appendBoardWildcard()
+                                    selectedRackSlot = null
+                                } else {
+                                    val prev = selectedRackSlot
+                                    if (prev == null) {
+                                        selectedRackSlot = slot
+                                    } else if (prev == slot) {
+                                        selectedRackSlot = null
+                                    } else {
+                                        viewModel.swapRackTiles(prev, slot)
+                                        selectedRackSlot = null
+                                    }
+                                }
+                            }
+                        )
+
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            state.rack.forEach { ch ->
-                                TactileLetterTile(
-                                    letter = ch,
-                                    mode = gameMode,
-                                    isWildcard = ch == '?' || ch == '*',
-                                    size = 38.dp
-                                )
-                            }
+                            Text(
+                                text = when {
+                                    selectedRackSlot != null -> "Tap another tile to swap slots"
+                                    state.rack.length < 7 -> "${state.rack.length}/7 tiles · Tap empty slot for blank (?)"
+                                    else -> "7/7 full rack · Tap 2 tiles to rearrange"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                             if (state.rack.length < 7) {
                                 AssistChip(
                                     onClick = { viewModel.appendBoardWildcard() },
@@ -884,6 +936,7 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
         val (row, col) = editingCoord
         val existingCell = state.tiles[row][col]
         var isBlankTile by remember(editingCoord, existingCell) { mutableStateOf(existingCell.isBlank) }
+        var advanceDir by remember { mutableStateOf<Direction?>(Direction.ACROSS) }
 
         ModalBottomSheet(
             onDismissRequest = { viewModel.dismissCellEditor() },
@@ -894,8 +947,8 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
-                    .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(bottom = 26.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -904,8 +957,10 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                 ) {
                     Column {
                         Text(
-                            text = "Square ${'A' + row}${col + 1}",
-                            style = MaterialTheme.typography.titleLarge
+                            text = "Square ${'A' + row}${col + 1}" +
+                                if (!existingCell.isEmpty) " · ${existingCell.letter}" else "",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
                         )
                         val bonus = state.bonusGrid[row][col]
                         if (bonus != BonusType.NONE) {
@@ -930,6 +985,59 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                     }
                 }
 
+                // Rapid Word Entry Direction Stepper (Across / Down / Single)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = advanceDir == Direction.ACROSS,
+                        onClick = { advanceDir = Direction.ACROSS },
+                        label = { Text("→ Across") },
+                        leadingIcon = {
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(15.dp))
+                        },
+                        modifier = Modifier.testTag("editor_advance_across")
+                    )
+                    FilterChip(
+                        selected = advanceDir == Direction.DOWN,
+                        onClick = { advanceDir = Direction.DOWN },
+                        label = { Text("↓ Down") },
+                        leadingIcon = {
+                            Icon(Icons.Filled.ArrowDownward, contentDescription = null, modifier = Modifier.size(15.dp))
+                        },
+                        modifier = Modifier.testTag("editor_advance_down")
+                    )
+                    FilterChip(
+                        selected = advanceDir == null,
+                        onClick = { advanceDir = null },
+                        label = { Text("Single") },
+                        modifier = Modifier.testTag("editor_advance_single")
+                    )
+                    IconButton(
+                        onClick = {
+                            if (advanceDir == Direction.DOWN) viewModel.moveSelectedCell(-1, 0)
+                            else viewModel.moveSelectedCell(0, -1)
+                        },
+                        modifier = Modifier.testTag("editor_prev_cell")
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Previous square")
+                    }
+                    IconButton(
+                        onClick = {
+                            if (advanceDir == Direction.DOWN) viewModel.moveSelectedCell(1, 0)
+                            else viewModel.moveSelectedCell(0, 1)
+                        },
+                        modifier = Modifier.testTag("editor_next_cell")
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Next square")
+                    }
+                }
+
+                // Tactile Scrabble Tile Keyboard with Point Values
                 val letters = ('A'..'Z').toList()
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     letters.chunked(7).forEach { rowChars ->
@@ -939,27 +1047,45 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                         ) {
                             rowChars.forEach { ch ->
                                 val isCurrent = existingCell.letter == ch
+                                val pts = if (isBlankTile) 0 else ScoringEngine.tileValue(ch, gameMode)
                                 Surface(
                                     shape = RoundedCornerShape(10.dp),
                                     color = if (isCurrent) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    else com.example.ui.theme.TileFaceIvory,
+                                    shadowElevation = 2.dp,
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(48.dp)
+                                        .border(
+                                            width = 0.8.dp,
+                                            color = if (isCurrent) Color.White else com.example.ui.theme.TileBevelIvory,
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
                                         .clickable {
-                                            viewModel.setBoardCellTile(row, col, ch, isBlankTile)
-                                            viewModel.dismissCellEditor()
+                                            viewModel.setBoardCellTileAndAdvance(row, col, ch, isBlankTile, advanceDir)
                                         }
                                         .testTag("cell_key_$ch")
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
+                                    Box(modifier = Modifier.fillMaxSize()) {
                                         Text(
                                             text = ch.toString(),
                                             fontFamily = SpaceGroteskFontFamily,
-                                            fontWeight = FontWeight.Bold,
+                                            fontWeight = FontWeight.ExtraBold,
                                             fontSize = 16.sp,
                                             color = if (isCurrent) MaterialTheme.colorScheme.onPrimary
-                                            else MaterialTheme.colorScheme.onSurface
+                                            else com.example.ui.theme.TileTextDark,
+                                            modifier = Modifier.align(Alignment.Center)
+                                        )
+                                        Text(
+                                            text = pts.toString(),
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 8.sp,
+                                            color = if (isCurrent) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
+                                            else com.example.ui.theme.TileTextDark.copy(alpha = 0.7f),
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(end = 4.dp, bottom = 2.dp)
                                         )
                                     }
                                 }
@@ -971,20 +1097,39 @@ fun UnifiedSolverScreen(viewModel: TileFinderViewModel) {
                     }
                 }
 
-                OutlinedButton(
-                    onClick = {
-                        viewModel.setBoardCellTile(row, col, null, false)
-                        viewModel.dismissCellEditor()
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("clear_cell_button"),
-                    shape = RoundedCornerShape(12.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Filled.Backspace, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Clear Square")
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.setBoardCellTile(row, col, null, false)
+                            if (advanceDir == Direction.DOWN) viewModel.moveSelectedCell(-1, 0)
+                            else if (advanceDir == Direction.ACROSS) viewModel.moveSelectedCell(0, -1)
+                            else viewModel.dismissCellEditor()
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("clear_cell_button"),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Filled.Backspace, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Clear")
+                    }
+                    Button(
+                        onClick = { viewModel.dismissCellEditor() },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("done_editing_cell_button"),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Done")
+                    }
                 }
             }
         }

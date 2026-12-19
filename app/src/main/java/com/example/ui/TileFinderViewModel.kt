@@ -13,6 +13,7 @@ import com.example.data.BonusType
 import com.example.data.DictionaryRepository
 import com.example.data.DictionarySlot
 import com.example.data.DictionaryStats
+import com.example.data.Direction
 import com.example.data.GameMode
 import com.example.data.LetterStatus
 import com.example.data.MoveResult
@@ -86,6 +87,8 @@ data class BoardUiState(
     val ocrMessage: String? = null,
     val lastScanConfidence: Int? = null,
     val ambiguousCells: Set<Pair<Int, Int>> = emptySet(),
+    val lastPlayedCells: Set<Pair<Int, Int>> = emptySet(),
+    val isBoardZoomed: Boolean = false,
     val hasScanDebug: Boolean = false,
     val autoSuggest: Boolean = true,
     val canUndo: Boolean = false
@@ -480,6 +483,51 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun toggleBoardZoom() {
+        _boardState.update { it.copy(isBoardZoomed = !it.isBoardZoomed) }
+    }
+
+    fun moveSelectedCell(dRow: Int, dCol: Int) {
+        _boardState.update { state ->
+            val cur = state.selectedCell ?: return@update state
+            val nextR = (cur.first + dRow).coerceIn(0, BoardLayout.SIZE - 1)
+            val nextC = (cur.second + dCol).coerceIn(0, BoardLayout.SIZE - 1)
+            state.copy(selectedCell = nextR to nextC)
+        }
+    }
+
+    fun setBoardCellTileAndAdvance(
+        row: Int,
+        col: Int,
+        letter: Char?,
+        isBlank: Boolean,
+        advanceDirection: Direction?
+    ) {
+        setBoardCellTile(row, col, letter, isBlank)
+        when (advanceDirection) {
+            Direction.ACROSS -> {
+                if (col + 1 < BoardLayout.SIZE) {
+                    _boardState.update { it.copy(selectedCell = row to (col + 1)) }
+                } else dismissCellEditor()
+            }
+            Direction.DOWN -> {
+                if (row + 1 < BoardLayout.SIZE) {
+                    _boardState.update { it.copy(selectedCell = (row + 1) to col) }
+                } else dismissCellEditor()
+            }
+            null -> dismissCellEditor()
+        }
+    }
+
+    fun swapRackTiles(firstIndex: Int, secondIndex: Int) {
+        val cur = _boardState.value.rack.toMutableList()
+        if (firstIndex !in cur.indices || secondIndex !in cur.indices || firstIndex == secondIndex) return
+        val tmp = cur[firstIndex]
+        cur[firstIndex] = cur[secondIndex]
+        cur[secondIndex] = tmp
+        _boardState.update { it.copy(rack = cur.joinToString("")) }
+    }
+
     fun toggleBonusEditMode() {
         _boardState.update { it.copy(isEditingBonuses = !it.isEditingBonuses, selectedCell = null) }
     }
@@ -568,6 +616,7 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
                 ocrMessage = null,
                 lastScanConfidence = null,
                 ambiguousCells = emptySet(),
+                lastPlayedCells = emptySet(),
                 hasScanDebug = false,
                 canUndo = undoStack.isNotEmpty()
             )
@@ -652,6 +701,7 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
                 rack = remainingRack.joinToString(""),
                 topMoves = emptyList(),
                 selectedMove = null,
+                lastPlayedCells = move.tilesUsed.map { it.row to it.col }.toSet(),
                 canUndo = undoStack.isNotEmpty()
             )
         }
@@ -679,6 +729,8 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
                 selectedMove = null,
                 ocrMessage = "Demo loaded · Tap any move to preview, or ⓘ for definitions & hooks.",
                 lastScanConfidence = null,
+                lastPlayedCells = emptySet(),
+                ambiguousCells = emptySet(),
                 canUndo = undoStack.isNotEmpty()
             )
         }
@@ -817,6 +869,7 @@ class TileFinderViewModel(application: Application) : AndroidViewModel(applicati
                 ocrMessage = scan.statusMessage,
                 lastScanConfidence = scan.confidencePercent,
                 ambiguousCells = scan.ambiguousCells,
+                lastPlayedCells = emptySet(),
                 hasScanDebug = scan.debugData != null,
                 selectedMove = null,
                 canUndo = undoStack.isNotEmpty()
